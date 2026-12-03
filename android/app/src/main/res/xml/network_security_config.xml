@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 允许客户端直连同局域网 IPv4（如 192.168.x.x / 10.x.x.x）的本地端口；VPS 仍强制走 HTTPS -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

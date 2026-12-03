@@ -49,6 +49,9 @@ DB_PATH = DATA_DIR / "drops.db"
 
 # 每个设备对应的 SSE 订阅队列集合
 SUBSCRIBERS: Dict[str, Set[asyncio.Queue]] = {dev: set() for dev in VALID_DEVICES}
+# 设备最近上报的局域网地址（仅内存态，用于同局域网大文件直连信令）
+LAN_PEERS: Dict[str, dict] = {}
+LAN_PEER_TTL_SEC = 600
 
 
 def init_storage() -> sqlite3.Connection:
@@ -149,18 +152,125 @@ def row_to_dict(row: sqlite3.Row) -> dict:
     }
 
 
-def notify_device(target: str, item: dict) -> None:
-    """向指定设备的所有活跃 SSE 订阅者广播新投递件。"""
-    payload = f"event: drop\ndata: {json.dumps(item, ensure_ascii=False)}\n\n"
+def notify_event(target: str, event_name: str, data: dict) -> int:
+    """向指定设备的所有活跃 SSE 订阅者广播指定事件，返回成功投递的连接数。"""
+    payload = f"event: {event_name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
     dead = []
+    delivered = 0
     for queue in list(SUBSCRIBERS.get(target, ())):
         try:
             queue.put_nowait(payload)
+            delivered += 1
         except asyncio.QueueFull:
             # 队列满说明该连接已卡死，标记移除，设备重连后会走 /api/pending 补拉
             dead.append(queue)
     for queue in dead:
         SUBSCRIBERS[target].discard(queue)
+    return delivered
+
+
+def notify_device(target: str, item: dict) -> None:
+    """向指定设备的所有活跃 SSE 订阅者广播新投递件。"""
+    notify_event(target, "drop", item)
+
+
+def _is_valid_lan_ip(ip: str) -> bool:
+    """只接受标准 IPv4 字面量，避免把异常字符串透传给客户端。"""
+    return bool(re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", ip))
+
+
+async def handle_lan_register(request: web.Request) -> web.Response:
+    """设备上报本机局域网 IPv4 列表与监听端口，并通知对端缓存。"""
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"error": "invalid json"}, status=400)
+
+    device = str(body.get("device", "")).strip()
+    if device not in VALID_DEVICES:
+        return web.json_response({"error": "invalid device"}, status=400)
+
+    raw_ips = body.get("ips", [])
+    if not isinstance(raw_ips, list):
+        return web.json_response({"error": "invalid ips"}, status=400)
+    ips = [str(x).strip() for x in raw_ips if _is_valid_lan_ip(str(x).strip())][:8]
+
+    try:
+        port = int(body.get("port", 0))
+    except (TypeError, ValueError):
+        return web.json_response({"error": "invalid port"}, status=400)
+    if port < 0 or port > 65535:
+        return web.json_response({"error": "invalid port"}, status=400)
+
+    info = {
+        "device": device,
+        "ips": ips,
+        "port": port,
+        "updated_at": time.time(),
+    }
+    LAN_PEERS[device] = info
+
+    # 广播给另一端，方便其内存缓存，发送大文件时免去一次查询
+    peer = "phone" if device == "mac" else "mac"
+    notify_event(peer, "peer_lan", info)
+    return web.json_response({"ok": True, "peer": info})
+
+
+async def handle_lan_peer(request: web.Request) -> web.Response:
+    """查询目标设备最近上报的局域网地址及在线状态。"""
+    device = request.query.get("device", "").strip()
+    if device not in VALID_DEVICES:
+        return web.json_response({"error": "invalid device"}, status=400)
+
+    info = LAN_PEERS.get(device)
+    now = time.time()
+    online = len(SUBSCRIBERS.get(device, ())) > 0
+    if not info or (now - info.get("updated_at", 0) > LAN_PEER_TTL_SEC and not online):
+        return web.json_response({"device": device, "ips": [], "port": 0, "online": online})
+    return web.json_response({
+        "device": device,
+        "ips": info.get("ips", []),
+        "port": info.get("port", 0),
+        "online": online,
+        "updated_at": info.get("updated_at", 0),
+    })
+
+
+async def handle_lan_offer(request: web.Request) -> web.Response:
+    """发送端发起局域网直传邀约：仅在目标端 SSE 在线时转发，离线则立刻返回 delivered=False。"""
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"error": "invalid json"}, status=400)
+
+    target = str(body.get("target", "")).strip()
+    if target not in VALID_DEVICES:
+        return web.json_response({"error": "invalid target"}, status=400)
+
+    offer_id = str(body.get("offer_id", "")).strip()
+    if not re.fullmatch(r"[0-9a-fA-F-]{8,64}", offer_id):
+        return web.json_response({"error": "invalid offer_id"}, status=400)
+
+    raw_ips = body.get("ips", [])
+    ips = [str(x).strip() for x in raw_ips if _is_valid_lan_ip(str(x).strip())][:8] if isinstance(raw_ips, list) else []
+    try:
+        port = int(body.get("port", 0))
+    except (TypeError, ValueError):
+        port = 0
+    if not ips or port <= 0 or port > 65535:
+        return web.json_response({"error": "invalid lan endpoint"}, status=400)
+
+    offer = {
+        "offer_id": offer_id,
+        "filename": sanitize_filename(str(body.get("filename", "")), str(body.get("mime", ""))),
+        "size": int(body.get("size", 0)),
+        "sha256": str(body.get("sha256", "")).strip().lower(),
+        "mime": str(body.get("mime", "application/octet-stream")).split(";")[0].strip(),
+        "ips": ips,
+        "port": port,
+    }
+    delivered = notify_event(target, "lan_offer", offer)
+    return web.json_response({"delivered": delivered > 0, "subscribers": delivered})
 
 
 def publish_drop(
@@ -428,6 +538,15 @@ async def handle_events(request: web.Request) -> web.StreamResponse:
 
     queue: asyncio.Queue = asyncio.Queue(maxsize=64)
     SUBSCRIBERS[device].add(queue)
+    # 连接建立时把对端已登记的局域网信息同步一次，减少发送前的额外查询
+    peer = "mac" if device == "phone" else "phone"
+    peer_info = LAN_PEERS.get(peer)
+    if peer_info and peer_info.get("ips") and peer_info.get("port", 0) > 0:
+        init_payload = f"event: peer_lan\ndata: {json.dumps(peer_info, ensure_ascii=False)}\n\n"
+        try:
+            queue.put_nowait(init_payload)
+        except asyncio.QueueFull:
+            pass
     try:
         while True:
             try:
@@ -758,6 +877,9 @@ def create_app() -> web.Application:
             web.get("/api/events", handle_events),
             web.get("/api/files/{drop_id}", handle_download),
             web.post("/api/ack/{drop_id}", handle_ack),
+            web.post("/api/lan/register", handle_lan_register),
+            web.get("/api/lan/peer", handle_lan_peer),
+            web.post("/api/lan/offer", handle_lan_offer),
         ]
     )
     return app

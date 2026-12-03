@@ -318,13 +318,32 @@ public final class DropReceiverService extends Service {
                 try (BufferedReader reader = new BufferedReader(
                         new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
                     String line;
+                    String currentEvent = "drop";
                     while (!stopRequested && (line = reader.readLine()) != null) {
+                        if (line.isEmpty()) {
+                            currentEvent = "drop";
+                            continue;
+                        }
+                        if (line.startsWith("event: ")) {
+                            currentEvent = line.substring(7).trim();
+                            continue;
+                        }
                         if (line.startsWith("data: ")) {
                             String json = line.substring(6).trim();
                             try {
-                                QuickDropClient.DropItem item = QuickDropClient.DropItem.fromJson(new JSONObject(json));
-                                if (!item.id.isEmpty()) {
-                                    workerPool.execute(() -> processOneDrop(item));
+                                JSONObject obj = new JSONObject(json);
+                                if ("peer_lan".equals(currentEvent)) {
+                                    QuickDropClient.updateCachedMacLan(obj);
+                                } else if ("lan_offer".equals(currentEvent)) {
+                                    QuickDropClient.LanOffer offer = QuickDropClient.LanOffer.fromJson(obj);
+                                    if (!offer.offerId.isEmpty()) {
+                                        workerPool.execute(() -> processLanOffer(offer));
+                                    }
+                                } else {
+                                    QuickDropClient.DropItem item = QuickDropClient.DropItem.fromJson(obj);
+                                    if (!item.id.isEmpty()) {
+                                        workerPool.execute(() -> processOneDrop(item));
+                                    }
                                 }
                             } catch (Exception ignored) {
                             }
@@ -400,7 +419,7 @@ public final class DropReceiverService extends Service {
 
             Prefs.addHistory(this, "收到", saved.filename, saved.uri.toString(), saved.mime, item.size);
             broadcastState();
-            notifyFileReceived(saved);
+            notifyFileReceived(saved, false);
         } catch (Exception e) {
             notifySimple("接收失败：" + item.filename, String.valueOf(e.getMessage()));
         } finally {
@@ -408,9 +427,27 @@ public final class DropReceiverService extends Service {
         }
     }
 
+    private void processLanOffer(QuickDropClient.LanOffer offer) {
+        String key = "lan_" + offer.offerId;
+        if (!inflightIds.add(key)) {
+            return;
+        }
+        try {
+            QuickDropClient.SavedFile saved = client.downloadFromLanOffer(offer);
+            if (saved != null) {
+                Prefs.addHistory(this, "⚡局域网收到", saved.filename, saved.uri.toString(), saved.mime, offer.size);
+                broadcastState();
+                notifyFileReceived(saved, true);
+            }
+        } finally {
+            inflightIds.remove(key);
+        }
+    }
+
     private void runUploads(List<String> paths, List<String> names, List<String> mimes) {
         int count = Math.min(paths.size(), Math.min(names.size(), mimes.size()));
         int ok = 0;
+        int lanOk = 0;
         String lastName = "";
         for (int i = 0; i < count; i++) {
             File f = new File(paths.get(i));
@@ -419,10 +456,11 @@ public final class DropReceiverService extends Service {
             try {
                 if (!f.isFile()) continue;
                 long fileLen = f.length();
-                client.uploadFileToMac(f, name, mime);
+                boolean usedLan = client.uploadFileToMac(f, name, mime);
                 ok++;
+                if (usedLan) lanOk++;
                 lastName = name;
-                Prefs.addHistory(this, "发出", name, "", mime, fileLen);
+                Prefs.addHistory(this, usedLan ? "⚡局域网发出" : "发出", name, "", mime, fileLen);
                 broadcastState();
             } catch (Exception e) {
                 notifySimple("发送失败：" + name, String.valueOf(e.getMessage()));
@@ -432,8 +470,9 @@ public final class DropReceiverService extends Service {
         }
         if (ok > 0) {
             String msg = ok == 1 ? lastName : (lastName + " 等 " + ok + " 个文件");
-            showToast("已发给电脑：" + msg);
-            notifySimple("已发给电脑", msg);
+            String title = lanOk > 0 ? "⚡ 局域网已发给电脑" : "已发给电脑";
+            showToast(title + "：" + msg);
+            notifySimple(title, msg);
         }
         maybeStopIfIdle();
     }
@@ -445,7 +484,7 @@ public final class DropReceiverService extends Service {
         }
     }
 
-    private void notifyFileReceived(QuickDropClient.SavedFile saved) {
+    private void notifyFileReceived(QuickDropClient.SavedFile saved, boolean viaLan) {
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm == null) return;
 
@@ -459,9 +498,10 @@ public final class DropReceiverService extends Service {
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
         );
 
+        String title = viaLan ? "⚡ 局域网收到电脑文件（已存入下载）" : "已收到电脑文件（已存入下载）";
         Notification n = new Notification.Builder(this, CHANNEL_ALERT)
                 .setSmallIcon(R.drawable.ic_notify)
-                .setContentTitle("已收到电脑文件（已存入下载）")
+                .setContentTitle(title)
                 .setContentText(saved.filename)
                 .setAutoCancel(true)
                 .setContentIntent(pi)

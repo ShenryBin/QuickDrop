@@ -1,5 +1,6 @@
 import AppKit
 import CryptoKit
+import Darwin
 import Foundation
 import Network
 import ServiceManagement
@@ -109,6 +110,51 @@ struct HistoryRecord: Codable, Identifiable {
 // MARK: - 工具函数
 
 let CHUNK_THRESHOLD: Int64 = 20 * 1024 * 1024
+let LAN_THRESHOLD: Int64 = 2 * 1024 * 1024 // >= 2 MB 优先尝试同局域网直传
+let LAN_DEFAULT_PORT: UInt16 = 18421
+
+/// 获取本机真实局域网 IPv4 地址列表（过滤虚拟/代理网卡，优先 en0 Wi-Fi）
+func getLocalLANIPs() -> [String] {
+    var ifaddr: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr else { return [] }
+    defer { freeifaddrs(ifaddr) }
+
+    let skipPrefixes = ["lo", "utun", "awdl", "llw", "bridge", "gif", "stf", "anpi", "ap", "vmenet", "docker"]
+    var preferred: [String] = []
+    var others: [String] = []
+
+    var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
+    while let cur = ptr {
+        let iface = cur.pointee
+        ptr = iface.ifa_next
+        guard let addr = iface.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) else { continue }
+        let flags = Int32(iface.ifa_flags)
+        if (flags & IFF_UP) == 0 || (flags & IFF_LOOPBACK) != 0 { continue }
+
+        let name = String(cString: iface.ifa_name)
+        if skipPrefixes.contains(where: { name.hasPrefix($0) }) { continue }
+
+        var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+        let res = getnameinfo(addr, socklen_t(addr.pointee.sa_len), &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST)
+        guard res == 0 else { continue }
+        let ip = String(cString: hostBuf)
+
+        // 只保留 RFC1918 私有局域网网段，排除 169.254.x.x 和 198.18.x.x 等虚拟/链路地址
+        let parts = ip.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4 else { continue }
+        let isPrivate = (parts[0] == 192 && parts[1] == 168)
+            || (parts[0] == 10)
+            || (parts[0] == 172 && parts[1] >= 16 && parts[1] <= 31)
+        guard isPrivate else { continue }
+
+        if name == "en0" {
+            if !preferred.contains(ip) { preferred.append(ip) }
+        } else {
+            if !others.contains(ip) { others.append(ip) }
+        }
+    }
+    return preferred + others
+}
 
 func logMsg(_ text: String) {
     let ts = ISO8601DateFormatter().string(from: Date())
@@ -303,6 +349,493 @@ final class QuickDropClient {
         }
         return try JSONDecoder().decode(DropItem.self, from: doneData)
     }
+
+    /// 向 VPS 上报本机局域网地址和监听端口，供手机端缓存直连
+    func registerLAN(ips: [String], port: UInt16) async {
+        guard port > 0 else { return }
+        do {
+            var req = try makeRequest(path: "/api/lan/register", method: "POST")
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            let body: [String: Any] = ["device": "mac", "ips": ips, "port": Int(port)]
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+            _ = try await session.data(for: req)
+        } catch {
+            logMsg("上报局域网地址失败: \(error.localizedDescription)")
+        }
+    }
+
+    /// 通过 VPS 向手机推送局域网直传邀约，返回手机是否在线收到
+    func sendLANOffer(offerId: String, filename: String, size: Int64, sha256: String, ips: [String], port: UInt16) async -> Bool {
+        do {
+            var req = try makeRequest(path: "/api/lan/offer", method: "POST")
+            req.timeoutInterval = 4
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            let body: [String: Any] = [
+                "offer_id": offerId,
+                "target": "phone",
+                "filename": filename,
+                "size": size,
+                "sha256": sha256,
+                "mime": "application/octet-stream",
+                "ips": ips,
+                "port": Int(port)
+            ]
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+            let (data, resp) = try await session.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let delivered = obj["delivered"] as? Bool else {
+                return false
+            }
+            return delivered
+        } catch {
+            return false
+        }
+    }
+}
+
+// MARK: - 本地局域网极速直传服务（空闲时内核阻塞，零 CPU 占用）
+
+final class LanOfferState {
+    let id: String
+    let fileURL: URL
+    let filename: String
+    let size: Int64
+    let sha256: String
+
+    private let lock = NSLock()
+    private var _claimed = false
+    private var _completed = false
+    private var _failed = false
+
+    let claimSem = DispatchSemaphore(value: 0)
+    let doneSem = DispatchSemaphore(value: 0)
+
+    init(id: String, fileURL: URL, filename: String, size: Int64, sha256: String) {
+        self.id = id
+        self.fileURL = fileURL
+        self.filename = filename
+        self.size = size
+        self.sha256 = sha256
+    }
+
+    var isClaimed: Bool { lock.withLock { _claimed } }
+    var isCompleted: Bool { lock.withLock { _completed } }
+
+    func markClaimed() {
+        let shouldSignal = lock.withLock { () -> Bool in
+            if _claimed { return false }
+            _claimed = true
+            return true
+        }
+        if shouldSignal { claimSem.signal() }
+    }
+
+    func markCompleted() {
+        let shouldSignal = lock.withLock { () -> Bool in
+            if _completed { return false }
+            _completed = true
+            return true
+        }
+        if shouldSignal { doneSem.signal() }
+    }
+
+    func markFailed() {
+        let shouldSignal = lock.withLock { () -> Bool in
+            if _completed || _failed { return false }
+            _failed = true
+            return true
+        }
+        if shouldSignal { doneSem.signal() }
+    }
+}
+
+final class LocalLANServer {
+    private var token: String
+    private var downloadDir: URL
+    private let configLock = NSLock()
+
+    private var listenFd: Int32 = -1
+    private var isStopped = false
+    private(set) var port: UInt16 = 0
+
+    private var offers: [String: LanOfferState] = [:]
+    private let offersLock = NSLock()
+
+    var onReceivedFile: ((URL, Int64) -> Void)?
+
+    init(token: String, downloadDir: URL) {
+        self.token = token
+        self.downloadDir = downloadDir
+    }
+
+    func updateConfig(token: String, downloadDir: URL) {
+        configLock.withLock {
+            self.token = token
+            self.downloadDir = downloadDir
+        }
+    }
+
+    private func currentToken() -> String {
+        configLock.withLock { token }
+    }
+
+    private func currentDownloadDir() -> URL {
+        configLock.withLock { downloadDir }
+    }
+
+    func registerOffer(id: String, fileURL: URL, filename: String, size: Int64, sha256: String) -> LanOfferState {
+        let state = LanOfferState(id: id, fileURL: fileURL, filename: filename, size: size, sha256: sha256)
+        offersLock.withLock { offers[id] = state }
+        return state
+    }
+
+    func removeOffer(id: String) {
+        offersLock.withLock { _ = offers.removeValue(forKey: id) }
+    }
+
+    private func getOffer(id: String) -> LanOfferState? {
+        offersLock.withLock { offers[id] }
+    }
+
+    func start() {
+        guard listenFd < 0 else { return }
+        signal(SIGPIPE, SIG_IGN)
+
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            logMsg("创建局域网监听 socket 失败")
+            return
+        }
+
+        var reuse: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+
+        func tryBind(_ bindPort: UInt16) -> Bool {
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = bindPort.bigEndian
+            addr.sin_addr = in_addr(s_addr: INADDR_ANY.bigEndian)
+            return withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+                }
+            }
+        }
+
+        // 优先绑定固定端口 18421，避免防火墙重复弹窗；若被占用则由系统分配随机端口
+        if !tryBind(LAN_DEFAULT_PORT) && !tryBind(0) {
+            Darwin.close(fd)
+            logMsg("绑定局域网监听端口失败")
+            return
+        }
+
+        guard Darwin.listen(fd, 16) == 0 else {
+            Darwin.close(fd)
+            logMsg("监听局域网端口失败")
+            return
+        }
+
+        var boundAddr = sockaddr_in()
+        var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let okName = withUnsafeMutablePointer(to: &boundAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(fd, $0, &addrLen) == 0
+            }
+        }
+        self.port = okName ? UInt16(bigEndian: boundAddr.sin_port) : LAN_DEFAULT_PORT
+        self.listenFd = fd
+        self.isStopped = false
+        logMsg("局域网直传服务已监听端口 \(self.port)")
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            self?.acceptLoop(fd: fd)
+        }
+    }
+
+    func stop() {
+        isStopped = true
+        if listenFd >= 0 {
+            Darwin.shutdown(listenFd, SHUT_RDWR)
+            Darwin.close(listenFd)
+            listenFd = -1
+        }
+        port = 0
+    }
+
+    private func acceptLoop(fd: Int32) {
+        while !isStopped {
+            var clientAddr = sockaddr_in()
+            var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let clientFd = withUnsafeMutablePointer(to: &clientAddr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.accept(fd, $0, &clientLen)
+                }
+            }
+            if clientFd < 0 {
+                if isStopped { break }
+                if errno == EINTR { continue }
+                usleep(50_000)
+                continue
+            }
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.handleConnection(clientFd: clientFd)
+            }
+        }
+    }
+
+    private func handleConnection(clientFd: Int32) {
+        defer { Darwin.close(clientFd) }
+
+        var noSigPipe: Int32 = 1
+        setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        var rcvTv = timeval(tv_sec: 30, tv_usec: 0)
+        setsockopt(clientFd, SOL_SOCKET, SO_RCVTIMEO, &rcvTv, socklen_t(MemoryLayout<timeval>.size))
+        var sndTv = timeval(tv_sec: 60, tv_usec: 0)
+        setsockopt(clientFd, SOL_SOCKET, SO_SNDTIMEO, &sndTv, socklen_t(MemoryLayout<timeval>.size))
+
+        guard let (headerText, leftover) = readHTTPHeaders(fd: clientFd) else {
+            sendSimpleResponse(fd: clientFd, status: "400 Bad Request", body: #"{"error":"bad request"}"#)
+            return
+        }
+
+        let lines = headerText.components(separatedBy: "\r\n")
+        guard let requestLine = lines.first else {
+            sendSimpleResponse(fd: clientFd, status: "400 Bad Request", body: #"{"error":"bad request"}"#)
+            return
+        }
+        let reqParts = requestLine.split(separator: " ")
+        guard reqParts.count >= 2 else {
+            sendSimpleResponse(fd: clientFd, status: "400 Bad Request", body: #"{"error":"bad request"}"#)
+            return
+        }
+        let method = String(reqParts[0])
+        let rawPath = String(reqParts[1])
+        let path = rawPath.split(separator: "?").first.map(String.init) ?? rawPath
+
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            if let colon = line.firstIndex(of: ":") {
+                let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                headers[key] = val
+            }
+        }
+
+        // 严格校验 Bearer Token
+        let expectedAuth = "Bearer \(currentToken())"
+        guard let auth = headers["authorization"], !currentToken().isEmpty, auth == expectedAuth else {
+            sendSimpleResponse(fd: clientFd, status: "401 Unauthorized", body: #"{"error":"unauthorized"}"#)
+            return
+        }
+
+        if method == "GET" && path == "/lan/ping" {
+            sendSimpleResponse(fd: clientFd, status: "200 OK", body: #"{"ok":true}"#)
+        } else if method == "POST" && path == "/lan/upload" {
+            handleUpload(fd: clientFd, headers: headers, leftover: leftover)
+        } else if method == "GET" && path.hasPrefix("/lan/file/") {
+            let offerId = String(path.dropFirst("/lan/file/".count))
+            handleDownloadOffer(fd: clientFd, offerId: offerId)
+        } else if method == "POST" && path.hasPrefix("/lan/ack/") {
+            let offerId = String(path.dropFirst("/lan/ack/".count))
+            handleAckOffer(fd: clientFd, offerId: offerId)
+        } else {
+            sendSimpleResponse(fd: clientFd, status: "404 Not Found", body: #"{"error":"not found"}"#)
+        }
+    }
+
+    private func readHTTPHeaders(fd: Int32) -> (String, Data)? {
+        var buffer = Data()
+        let delimiter = Data([0x0D, 0x0A, 0x0D, 0x0A]) // \r\n\r\n
+        var chunk = [UInt8](repeating: 0, count: 4096)
+
+        while buffer.count < 32 * 1024 {
+            if let range = buffer.range(of: delimiter) {
+                let headerData = buffer.subdata(in: 0..<range.lowerBound)
+                let leftover = buffer.subdata(in: range.upperBound..<buffer.count)
+                guard let headerStr = String(data: headerData, encoding: .utf8) else { return nil }
+                return (headerStr, leftover)
+            }
+            let n = Darwin.recv(fd, &chunk, chunk.count, 0)
+            if n <= 0 { return nil }
+            buffer.append(chunk, count: n)
+        }
+        return nil
+    }
+
+    private func handleUpload(fd: Int32, headers: [String: String], leftover: Data) {
+        guard let lenStr = headers["content-length"], let contentLength = Int64(lenStr), contentLength >= 0 else {
+            sendSimpleResponse(fd: clientFdOr(fd), status: "411 Length Required", body: #"{"error":"missing content-length"}"#)
+            return
+        }
+        let rawName = headers["x-filename"] ?? "drop_\(Int(Date().timeIntervalSince1970))"
+        let decodedName = rawName.removingPercentEncoding ?? rawName
+        let safeName = decodedName.replacingOccurrences(of: "/", with: "_").trimmingCharacters(in: .whitespacesAndNewlines)
+        let filename = safeName.isEmpty ? "drop_\(Int(Date().timeIntervalSince1970))" : safeName
+        let expectedSha = (headers["x-sha256"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        let dir = currentDownloadDir()
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch {
+            sendSimpleResponse(fd: fd, status: "500 Internal Server Error", body: #"{"error":"mkdir failed"}"#)
+            return
+        }
+
+        let stagingURL = dir.appendingPathComponent(".quickdrop-lan-\(UUID().uuidString).part")
+        FileManager.default.createFile(atPath: stagingURL.path, contents: nil)
+        guard let handle = try? FileHandle(forWritingTo: stagingURL) else {
+            try? FileManager.default.removeItem(at: stagingURL)
+            sendSimpleResponse(fd: fd, status: "500 Internal Server Error", body: #"{"error":"open file failed"}"#)
+            return
+        }
+
+        var hasher = SHA256()
+        var written: Int64 = 0
+        var ioFailed = false
+
+        func writeBytes(_ data: Data) -> Bool {
+            guard !data.isEmpty else { return true }
+            do {
+                try handle.write(contentsOf: data)
+                hasher.update(data: data)
+                written += Int64(data.count)
+                return true
+            } catch {
+                return false
+            }
+        }
+
+        if !leftover.isEmpty {
+            let take = Int(min(Int64(leftover.count), contentLength))
+            if !writeBytes(leftover.prefix(take)) {
+                ioFailed = true
+            }
+        }
+
+        var buf = [UInt8](repeating: 0, count: 256 * 1024)
+        while !ioFailed && written < contentLength {
+            let toRead = Int(min(Int64(buf.count), contentLength - written))
+            let n = Darwin.recv(fd, &buf, toRead, 0)
+            if n <= 0 {
+                ioFailed = true
+                break
+            }
+            let slice = Data(bytes: buf, count: n)
+            if !writeBytes(slice) {
+                ioFailed = true
+                break
+            }
+        }
+
+        try? handle.close()
+
+        if ioFailed || written != contentLength {
+            try? FileManager.default.removeItem(at: stagingURL)
+            sendSimpleResponse(fd: fd, status: "400 Bad Request", body: #"{"error":"incomplete body"}"#)
+            return
+        }
+
+        let actualSha = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        if !expectedSha.isEmpty && actualSha != expectedSha {
+            try? FileManager.default.removeItem(at: stagingURL)
+            sendSimpleResponse(fd: fd, status: "400 Bad Request", body: #"{"error":"sha256 mismatch"}"#)
+            return
+        }
+
+        let finalURL = uniqueDestinationURL(in: dir, filename: filename)
+        do {
+            try FileManager.default.moveItem(at: stagingURL, to: finalURL)
+        } catch {
+            try? FileManager.default.removeItem(at: stagingURL)
+            sendSimpleResponse(fd: fd, status: "500 Internal Server Error", body: #"{"error":"move failed"}"#)
+            return
+        }
+
+        sendSimpleResponse(fd: fd, status: "201 Created", body: #"{"ok":true}"#)
+        logMsg("⚡ 局域网已收到文件: \(finalURL.path)")
+        onReceivedFile?(finalURL, written)
+    }
+
+    private func clientFdOr(_ fd: Int32) -> Int32 { fd }
+
+    private func handleDownloadOffer(fd: Int32, offerId: String) {
+        guard let offer = getOffer(id: offerId) else {
+            sendSimpleResponse(fd: fd, status: "404 Not Found", body: #"{"error":"offer not found"}"#)
+            return
+        }
+        // 标记已被手机接管，通知发送协程取消 VPS 回退倒计时
+        offer.markClaimed()
+
+        guard let handle = try? FileHandle(forReadingFrom: offer.fileURL) else {
+            offer.markFailed()
+            sendSimpleResponse(fd: fd, status: "500 Internal Server Error", body: #"{"error":"open file failed"}"#)
+            return
+        }
+        defer { try? handle.close() }
+
+        let encodedName = offer.filename.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? offer.filename
+        let header = "HTTP/1.1 200 OK\r\n"
+            + "Content-Type: application/octet-stream\r\n"
+            + "Content-Length: \(offer.size)\r\n"
+            + "X-Sha256: \(offer.sha256)\r\n"
+            + "X-Filename: \(encodedName)\r\n"
+            + "Connection: close\r\n\r\n"
+
+        guard let headerData = header.data(using: .utf8), sendAll(fd: fd, data: headerData) else {
+            offer.markFailed()
+            return
+        }
+
+        while true {
+            guard let chunk = try? handle.read(upToCount: 256 * 1024), !chunk.isEmpty else {
+                break
+            }
+            if !sendAll(fd: fd, data: chunk) {
+                offer.markFailed()
+                return
+            }
+        }
+    }
+
+    private func handleAckOffer(fd: Int32, offerId: String) {
+        if let offer = getOffer(id: offerId) {
+            offer.markCompleted()
+        }
+        sendSimpleResponse(fd: fd, status: "200 OK", body: #"{"ok":true}"#)
+    }
+
+    private func sendSimpleResponse(fd: Int32, status: String, body: String) {
+        let bodyData = body.data(using: .utf8) ?? Data()
+        let header = "HTTP/1.1 \(status)\r\n"
+            + "Content-Type: application/json; charset=utf-8\r\n"
+            + "Content-Length: \(bodyData.count)\r\n"
+            + "Connection: close\r\n\r\n"
+        if let hData = header.data(using: .utf8) {
+            _ = sendAll(fd: fd, data: hData)
+        }
+        if !bodyData.isEmpty {
+            _ = sendAll(fd: fd, data: bodyData)
+        }
+    }
+
+    private func sendAll(fd: Int32, data: Data) -> Bool {
+        return data.withUnsafeBytes { rawBuf -> Bool in
+            guard let base = rawBuf.baseAddress else { return true }
+            var totalSent = 0
+            let totalLen = rawBuf.count
+            while totalSent < totalLen {
+                let n = Darwin.send(fd, base.advanced(by: totalSent), totalLen - totalSent, 0)
+                if n <= 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                totalSent += n
+            }
+            return true
+        }
+    }
 }
 
 // MARK: - 已签收 ID 本地幂等缓存
@@ -345,6 +878,7 @@ final class SSEWatcher: NSObject, URLSessionDataDelegate {
     private var session: URLSession!
     private var task: URLSessionDataTask?
     private var buffer = Data()
+    private var currentEvent = "drop"
     private var lastActivity = Date()
     private var watchdogTimer: Timer?
     private var retryDelay: TimeInterval = 1.5
@@ -440,8 +974,14 @@ final class SSEWatcher: NSObject, URLSessionDataDelegate {
         while let range = buffer.range(of: Data([0x0A])) {
             let lineData = buffer.subdata(in: 0..<range.lowerBound)
             buffer.removeSubrange(0..<range.upperBound)
-            if let line = String(data: lineData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-               line.hasPrefix("data: ") {
+            guard let line = String(data: lineData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+                continue
+            }
+            if line.isEmpty {
+                currentEvent = "drop"
+            } else if line.hasPrefix("event: ") {
+                currentEvent = String(line.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+            } else if line.hasPrefix("data: ") && currentEvent == "drop" {
                 let jsonStr = String(line.dropFirst(6))
                 if let payload = jsonStr.data(using: .utf8),
                    let item = try? JSONDecoder().decode(DropItem.self, from: payload) {
@@ -955,6 +1495,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var config: AppConfig = .empty
     private var client: QuickDropClient?
     private var watcher: SSEWatcher?
+    private var lanServer: LocalLANServer?
+    private var lastReportedLANIPs: [String] = []
     private var appState: AppState!
     private var settingsState: SettingsState!
     private var clickOutsideMonitor: Any?
@@ -1094,6 +1636,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try? AppConfig.save(config)
             if config.isConfigured {
                 client = QuickDropClient(config: config)
+                lanServer?.updateConfig(token: config.token, downloadDir: config.resolvedDownloadDir)
             }
             settingsState.setStatus("保存目录已更新", isError: false)
         }
@@ -1179,6 +1722,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateIcon(isOnline: false, activeJobs: appState.activeJobs)
 
         client = QuickDropClient(config: cfg)
+
+        // 启动或更新本地局域网直传服务（空闲时内核阻塞，零 CPU 占用）
+        if let existing = lanServer {
+            existing.updateConfig(token: cfg.token, downloadDir: cfg.resolvedDownloadDir)
+        } else {
+            let srv = LocalLANServer(token: cfg.token, downloadDir: cfg.resolvedDownloadDir)
+            srv.onReceivedFile = { [weak self] savedURL, sizeBytes in
+                guard let self = self else { return }
+                Task { @MainActor in
+                    self.appState.addHistory(direction: "in", filename: savedURL.lastPathComponent, sizeBytes: sizeBytes, url: savedURL)
+                    self.appState.showToast("⚡ 局域网已收到 \(savedURL.lastPathComponent)")
+                }
+                sendSystemNotification(title: "QuickDrop ⚡ 局域网已收到文件", body: savedURL.lastPathComponent)
+            }
+            srv.start()
+            lanServer = srv
+        }
+
         let newWatcher = SSEWatcher(config: cfg)
         newWatcher.onStatusChange = { [weak self] online in
             Task { @MainActor in
@@ -1189,6 +1750,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         newWatcher.onConnected = { [weak self] in
             self?.syncPendingDrops()
+            self?.reportLANEndpoint(force: true)
         }
         newWatcher.onDropEvent = { [weak self] item in
             self?.handleIncomingDrop(item)
@@ -1365,9 +1927,80 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 logMsg("网络恢复，触发重连并补拉")
                 DispatchQueue.main.async { self?.watcher?.reconnectNow() }
             }
+            if nowSatisfied {
+                // 切换 Wi-Fi 或连接手机热点后延迟 0.6s 等 DHCP 分配完成，再更新局域网 IP
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.6) {
+                    self?.reportLANEndpoint(force: false)
+                }
+            }
             lastSatisfied = nowSatisfied
         }
         pathMonitor.start(queue: DispatchQueue(label: "quickdrop.netmonitor"))
+    }
+
+    private func reportLANEndpoint(force: Bool) {
+        guard let client = self.client, let srv = self.lanServer, srv.port > 0 else { return }
+        let ips = getLocalLANIPs()
+        if !force && ips == lastReportedLANIPs { return }
+        lastReportedLANIPs = ips
+        let port = srv.port
+        logMsg("上报局域网地址: \(ips) 端口 \(port)")
+        Task {
+            await client.registerLAN(ips: ips, port: port)
+        }
+    }
+
+    /// 大文件优先尝试通过局域网直传给手机：手机离线则 0ms 回退，不通则 1.5s 内无感回退 VPS
+    private func trySendViaLAN(fileURL: URL, fileSize: Int64, client: QuickDropClient) async -> Bool {
+        guard fileSize >= LAN_THRESHOLD, let srv = self.lanServer, srv.port > 0 else { return false }
+        let ips = getLocalLANIPs()
+        guard !ips.isEmpty else { return false }
+
+        // 先顺手算 SHA-256，即使回退 VPS 也只是正常流程所需
+        guard let sha256 = try? sha256OfFile(fileURL) else { return false }
+
+        let offerId = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let filename = fileURL.lastPathComponent
+        let offer = srv.registerOffer(id: offerId, fileURL: fileURL, filename: filename, size: fileSize, sha256: sha256)
+        defer { srv.removeOffer(id: offerId) }
+
+        let delivered = await client.sendLANOffer(
+            offerId: offerId,
+            filename: filename,
+            size: fileSize,
+            sha256: sha256,
+            ips: ips,
+            port: srv.port
+        )
+        guard delivered else {
+            logMsg("手机当前未在线，直接走 VPS 上传: \(filename)")
+            return false
+        }
+
+        // 阶段 1：最多等 1.5 秒看手机是否直连上来拉取
+        let claimed = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let res = offer.claimSem.wait(timeout: .now() + 1.5)
+                cont.resume(returning: res == .success && offer.isClaimed)
+            }
+        }
+        guard claimed else {
+            logMsg("局域网 1.5s 未建立直连，自动回退 VPS: \(filename)")
+            return false
+        }
+
+        logMsg("⚡ 手机已连入局域网通道，开始直传: \(filename)")
+        // 阶段 2：手机已在局域网拉取，等待手机校验落盘并回调 ack
+        let completed = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let res = offer.doneSem.wait(timeout: .now() + 600)
+                cont.resume(returning: res == .success && offer.isCompleted)
+            }
+        }
+        if !completed {
+            logMsg("局域网直传未完成，回退 VPS 补发: \(filename)")
+        }
+        return completed
     }
 
     private func syncPendingDrops() {
@@ -1455,16 +2088,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.updateIcon(isOnline: self.appState.isOnline, activeJobs: self.appState.activeJobs)
             }
             var sentNames: [String] = []
+            var lanCount = 0
             for url in regularFiles {
                 do {
                     let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
                     let fSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-                    _ = try await client.uploadFile(fileURL: url, target: "phone")
+                    let sentByLan = await self.trySendViaLAN(fileURL: url, fileSize: fSize, client: client)
+                    if sentByLan {
+                        lanCount += 1
+                    } else {
+                        _ = try await client.uploadFile(fileURL: url, target: "phone")
+                    }
                     sentNames.append(url.lastPathComponent)
                     await MainActor.run {
                         self.appState.addHistory(direction: "out", filename: url.lastPathComponent, sizeBytes: fSize, url: url)
                     }
-                    logMsg("已发送给手机: \(url.lastPathComponent)")
+                    logMsg(sentByLan ? "⚡ 局域网已发送给手机: \(url.lastPathComponent)" : "已发送给手机: \(url.lastPathComponent)")
                 } catch {
                     logMsg("发送失败 \(url.lastPathComponent): \(error.localizedDescription)")
                     sendSystemNotification(title: "QuickDrop 发送失败", body: "\(url.lastPathComponent)：\(error.localizedDescription)")
@@ -1476,8 +2115,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             if !sentNames.isEmpty {
                 let summary = sentNames.count == 1 ? sentNames[0] : "\(sentNames[0]) 等 \(sentNames.count) 个文件"
-                await MainActor.run { self.appState.showToast("已发往手机：\(summary)") }
-                sendSystemNotification(title: "已发往手机", body: summary)
+                let prefix = lanCount > 0 ? "⚡ 局域网已发往手机" : "已发往手机"
+                await MainActor.run { self.appState.showToast("\(prefix)：\(summary)") }
+                sendSystemNotification(title: prefix, body: summary)
             }
         }
     }
@@ -1508,6 +2148,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func quitApp() {
         watcher?.stop()
+        lanServer?.stop()
         NSApp.terminate(nil)
     }
 }

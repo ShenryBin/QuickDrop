@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.Proxy;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -40,7 +41,83 @@ import java.util.UUID;
  */
 public final class QuickDropClient {
     private static final long CHUNK_THRESHOLD = 20L * 1024 * 1024;
+    private static final long LAN_THRESHOLD = 2L * 1024 * 1024; // >= 2 MB 优先尝试同局域网直传
+    private static final int LAN_CONNECT_TIMEOUT_MS = 350;      // 局域网极短握手超时，不通秒回退
     private static final int IO_BUFFER = 64 * 1024;
+
+    public static final class LanPeer {
+        public final List<String> ips;
+        public final int port;
+        public final long cachedAtMs;
+
+        public LanPeer(List<String> ips, int port, long cachedAtMs) {
+            this.ips = ips;
+            this.port = port;
+            this.cachedAtMs = cachedAtMs;
+        }
+    }
+
+    public static final class LanOffer {
+        public final String offerId;
+        public final String filename;
+        public final long size;
+        public final String sha256;
+        public final String mime;
+        public final List<String> ips;
+        public final int port;
+
+        public LanOffer(String offerId, String filename, long size, String sha256, String mime, List<String> ips, int port) {
+            this.offerId = offerId;
+            this.filename = filename;
+            this.size = size;
+            this.sha256 = sha256;
+            this.mime = mime;
+            this.ips = ips;
+            this.port = port;
+        }
+
+        public static LanOffer fromJson(JSONObject o) {
+            List<String> ipList = new ArrayList<>();
+            JSONArray arr = o.optJSONArray("ips");
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    String ip = arr.optString(i, "").trim();
+                    if (!ip.isEmpty()) ipList.add(ip);
+                }
+            }
+            return new LanOffer(
+                    o.optString("offer_id", ""),
+                    o.optString("filename", "unknown"),
+                    o.optLong("size", 0),
+                    o.optString("sha256", ""),
+                    o.optString("mime", "application/octet-stream"),
+                    ipList,
+                    o.optInt("port", 0)
+            );
+        }
+    }
+
+    private static volatile LanPeer sCachedMacLan = null;
+
+    public static void updateCachedMacLan(JSONObject obj) {
+        if (obj == null) return;
+        String dev = obj.optString("device", "mac");
+        if (!"mac".equals(dev)) return;
+        int port = obj.optInt("port", 0);
+        JSONArray arr = obj.optJSONArray("ips");
+        List<String> ips = new ArrayList<>();
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                String ip = arr.optString(i, "").trim();
+                if (!ip.isEmpty()) ips.add(ip);
+            }
+        }
+        if (port > 0 && !ips.isEmpty()) {
+            sCachedMacLan = new LanPeer(ips, port, System.currentTimeMillis());
+        } else {
+            sCachedMacLan = null;
+        }
+    }
 
     public static final class DropItem {
         public final String id;
@@ -301,13 +378,190 @@ public final class QuickDropClient {
         }
     }
 
+    private HttpURLConnection openLanConn(String ip, int port, String path, String method, int connectTimeoutMs, int readTimeoutMs) throws IOException {
+        URL url = new URL("http://" + ip + ":" + port + path);
+        // 显式跳过系统代理，确保局域网/热点内网 IP 直连不被 HTTP 代理劫持
+        HttpURLConnection conn = (HttpURLConnection) url.openConnection(Proxy.NO_PROXY);
+        conn.setRequestMethod(method);
+        conn.setConnectTimeout(connectTimeoutMs);
+        conn.setReadTimeout(readTimeoutMs);
+        conn.setRequestProperty("Authorization", "Bearer " + Prefs.getToken(ctx));
+        conn.setRequestProperty("User-Agent", "QuickDrop/1.0");
+        return conn;
+    }
+
     /**
-     * 上传缓存文件发往 Mac（<= 20 MB 单次直传，> 20 MB 自动 20 MB 分片）。
+     * 尝试通过局域网直连 Mac 拉取大文件；若不在同局域网或握手失败，静默返回 null 等待 Mac 自动回退 VPS。
      */
-    public void uploadFileToMac(File file, String filename, String mime) throws Exception {
+    public SavedFile downloadFromLanOffer(LanOffer offer) {
+        if (offer == null || offer.offerId.isEmpty() || offer.port <= 0 || offer.ips.isEmpty()) {
+            return null;
+        }
+        ContentResolver cr = ctx.getContentResolver();
+        String mime = (offer.mime == null || offer.mime.isEmpty() || "application/octet-stream".equals(offer.mime))
+                ? guessMime(offer.filename) : offer.mime;
+
+        for (String ip : offer.ips) {
+            HttpURLConnection conn = null;
+            Uri destUri = null;
+            try {
+                conn = openLanConn(ip, offer.port, "/lan/file/" + offer.offerId, "GET", LAN_CONNECT_TIMEOUT_MS, 60_000);
+                int code = conn.getResponseCode();
+                if (code != 200) {
+                    continue;
+                }
+
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.Downloads.DISPLAY_NAME, offer.filename);
+                values.put(MediaStore.Downloads.MIME_TYPE, mime);
+                values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                values.put(MediaStore.Downloads.IS_PENDING, 1);
+
+                destUri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                if (destUri == null) {
+                    return null;
+                }
+
+                MessageDigest md = MessageDigest.getInstance("SHA-256");
+                try (InputStream in = new BufferedInputStream(conn.getInputStream());
+                     OutputStream out = cr.openOutputStream(destUri)) {
+                    if (out == null) {
+                        throw new IOException("无法打开输出流");
+                    }
+                    byte[] buf = new byte[IO_BUFFER];
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        out.write(buf, 0, n);
+                        md.update(buf, 0, n);
+                    }
+                    out.flush();
+                }
+
+                String actualSha = bytesToHex(md.digest());
+                if (!offer.sha256.isEmpty() && !actualSha.equalsIgnoreCase(offer.sha256)) {
+                    throw new IOException("SHA-256 校验失败");
+                }
+
+                ContentValues done = new ContentValues();
+                done.put(MediaStore.Downloads.IS_PENDING, 0);
+                cr.update(destUri, done, null, null);
+
+                // 通知 Mac 局域网接收完成
+                ackLanOffer(ip, offer.port, offer.offerId);
+                return new SavedFile(destUri, offer.filename, mime);
+            } catch (Exception ignored) {
+                if (destUri != null) {
+                    try {
+                        cr.delete(destUri, null, null);
+                    } catch (Exception ignored2) {
+                    }
+                }
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
+            }
+        }
+        return null;
+    }
+
+    private void ackLanOffer(String ip, int port, String offerId) {
+        HttpURLConnection conn = null;
+        try {
+            conn = openLanConn(ip, port, "/lan/ack/" + offerId, "POST", 2_000, 3_000);
+            conn.setDoOutput(true);
+            conn.setFixedLengthStreamingMode(0);
+            conn.getResponseCode();
+        } catch (Exception ignored) {
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private LanPeer getOrFetchMacLan() {
+        LanPeer cached = sCachedMacLan;
+        long now = System.currentTimeMillis();
+        if (cached != null && (now - cached.cachedAtMs) < 60_000 && cached.port > 0 && !cached.ips.isEmpty()) {
+            return cached;
+        }
+        HttpURLConnection conn = null;
+        try {
+            conn = openConn("/api/lan/peer?device=mac", "GET", 2_500);
+            conn.setConnectTimeout(2_000);
+            if (conn.getResponseCode() == 200) {
+                JSONObject obj = new JSONObject(readAllUtf8(conn.getInputStream()));
+                updateCachedMacLan(obj);
+                return sCachedMacLan;
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+        return cached;
+    }
+
+    private String probeReachableMacIp(LanPeer peer) {
+        if (peer == null || peer.port <= 0 || peer.ips.isEmpty()) return null;
+        for (String ip : peer.ips) {
+            HttpURLConnection conn = null;
+            try {
+                conn = openLanConn(ip, peer.port, "/lan/ping", "GET", LAN_CONNECT_TIMEOUT_MS, LAN_CONNECT_TIMEOUT_MS);
+                if (conn.getResponseCode() == 200) {
+                    return ip;
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }
+        return null;
+    }
+
+    private boolean tryUploadViaLan(File file, String filename, String safeMime, String sha256) {
+        LanPeer peer = getOrFetchMacLan();
+        String reachableIp = probeReachableMacIp(peer);
+        if (reachableIp == null || peer == null) {
+            return false;
+        }
+        HttpURLConnection conn = null;
+        try {
+            long size = file.length();
+            conn = openLanConn(reachableIp, peer.port, "/lan/upload", "POST", 1_500, 120_000);
+            conn.setDoOutput(true);
+            conn.setFixedLengthStreamingMode(size);
+            conn.setRequestProperty("Content-Type", safeMime);
+            conn.setRequestProperty("X-Filename", URLEncoder.encode(filename, "UTF-8").replace("+", "%20"));
+            conn.setRequestProperty("X-Sha256", sha256);
+
+            try (InputStream in = new BufferedInputStream(new FileInputStream(file));
+                 OutputStream out = conn.getOutputStream()) {
+                byte[] buf = new byte[IO_BUFFER];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                }
+                out.flush();
+            }
+            return conn.getResponseCode() == 201;
+        } catch (Exception ignored) {
+            return false;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    /**
+     * 上传缓存文件发往 Mac：>= 2 MB 优先尝试同局域网直传，不通或失败自动无感回退 VPS（<= 20 MB 单次直传，> 20 MB 自动分片）。
+     * 返回 true 表示通过局域网直传成功，false 表示通过 VPS 上传成功。
+     */
+    public boolean uploadFileToMac(File file, String filename, String mime) throws Exception {
         long size = file.length();
         String sha256 = sha256OfFile(file);
         String safeMime = (mime == null || mime.isEmpty()) ? "application/octet-stream" : mime;
+
+        if (size >= LAN_THRESHOLD && tryUploadViaLan(file, filename, safeMime, sha256)) {
+            return true;
+        }
 
         if (size <= CHUNK_THRESHOLD) {
             HttpURLConnection conn = openConn("/api/upload?target=mac", "POST", 120_000);
@@ -332,7 +586,7 @@ public final class QuickDropClient {
                 if (code != 201) {
                     throw new IOException("上传失败 HTTP " + code);
                 }
-                return;
+                return false;
             } finally {
                 conn.disconnect();
             }
@@ -385,6 +639,7 @@ public final class QuickDropClient {
         donePayload.put("parts", partIdx);
         donePayload.put("sha256", sha256);
         postJson("/api/uploads/" + uploadId + "/complete", donePayload, 201);
+        return false;
     }
 
     private JSONObject postJson(String path, JSONObject payload, int expectedCode) throws Exception {
