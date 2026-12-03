@@ -6,11 +6,11 @@
 
 ## 为什么做 QuickDrop？
 
-常见的局域网/P2P 传文件工具在校园网隔离、手机流量 CGNAT 以及 Android 后台冻结机制下经常断连或要求手机常驻前台。QuickDrop 采用**异步双信箱暂存转发**模型，从根源上绕开这些问题：
+常见的局域网/P2P 传文件工具在校园网隔离、手机流量 CGNAT 以及 Android 后台冻结机制下经常断连或要求手机常驻前台。QuickDrop 采用**基于自建服务器的异步存储转发（Store-and-Forward）**，从根源上绕开这些问题：
 
 ```text
-[Android 系统分享 / 选图 / 选文件] ──上传──▶ VPS 信箱 (to-mac)   ──SSE 秒推──▶ Mac ~/Downloads  ──签收删除
-[Mac 拖放 / 访达右键 / send-phone] ──上传──▶ VPS 信箱 (to-phone) ──自动拉取──▶ 手机 Download     ──签收删除
+[Android 系统分享 / 选图 / 选文件] ──上传──▶ VPS 待收队列 (to-mac)   ──SSE 秒推──▶ Mac ~/Downloads  ──签收删除
+[Mac 拖放 / 访达右键 / send-phone] ──上传──▶ VPS 待收队列 (to-phone) ──自动拉取──▶ 手机 Download     ──签收删除
 ```
 
 ## 核心特性
