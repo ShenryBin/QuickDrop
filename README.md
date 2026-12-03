@@ -121,6 +121,10 @@ QuickDrop/
 └── android/         # Android 极简原生 App（照片/文件双入口 + 系统分享 + 静音后台）
 ```
 
+## 社区致谢
+
+感谢 [LINUX DO](https://linux.do/) 社区真诚、友善、团结、专业的开源交流氛围，欢迎各位佬友体验交流与提建议。
+
 ## License
 
 [MIT](LICENSE)
