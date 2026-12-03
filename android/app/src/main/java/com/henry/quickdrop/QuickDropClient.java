@@ -118,6 +118,38 @@ public final class QuickDropClient {
     }
 
     /**
+     * 供设置面板「测试连接」按钮使用，不依赖已保存的 Prefs。
+     */
+    public static void testConnection(String rawServerUrl, String rawToken) throws IOException {
+        String base = rawServerUrl == null ? "" : rawServerUrl.trim();
+        while (base.endsWith("/")) {
+            base = base.substring(0, base.length() - 1);
+        }
+        String token = rawToken == null ? "" : rawToken.trim();
+        if (base.isEmpty() || token.isEmpty()) {
+            throw new IOException("请先填写服务器地址和访问密钥");
+        }
+        HttpURLConnection conn = (HttpURLConnection) new URL(base + "/api/pending?device=phone").openConnection();
+        conn.setRequestMethod("GET");
+        conn.setConnectTimeout(10_000);
+        conn.setReadTimeout(10_000);
+        conn.setRequestProperty("Authorization", "Bearer " + token);
+        conn.setRequestProperty("User-Agent", "QuickDrop/1.0");
+        try {
+            int code = conn.getResponseCode();
+            if (code == 200) {
+                return;
+            }
+            if (code == 401 || code == 403) {
+                throw new IOException("访问密钥无效或被拒绝 (HTTP " + code + ")");
+            }
+            throw new IOException("服务器返回异常状态 (HTTP " + code + ")");
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    /**
      * 先把系统分享过来的 Content Uri 拷贝到私有缓存目录，避免原 App 回收临时 URI 权限导致上传中断。
      */
     public static StagedUpload stageUriToCache(Context ctx, Uri uri) throws IOException {

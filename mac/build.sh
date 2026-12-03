@@ -20,7 +20,7 @@ mkdir -p "$APP_PATH/Contents/MacOS" "$APP_PATH/Contents/Resources"
 
 echo "[1/5] 编译原生 Swift 菜单栏 App..."
 swiftc -O "$SCRIPT_DIR/main.swift" \
-  -framework AppKit -framework SwiftUI -framework Network -framework CryptoKit -framework UniformTypeIdentifiers \
+  -framework AppKit -framework SwiftUI -framework Network -framework CryptoKit -framework UniformTypeIdentifiers -framework ServiceManagement \
   -o "$BIN_PATH"
 
 echo "[2/5] 生成图标、写入 Info.plist 并进行本地签名..."
@@ -55,9 +55,9 @@ cat > "$APP_PATH/Contents/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>1.2.6</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>9</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
@@ -83,21 +83,26 @@ EOF
 
 codesign --force --deep --sign - "$APP_PATH"
 
-echo "[3/5] 写入本机配置 ~/.config/quickdrop/config.json..."
+echo "[3/5] 检查本机配置 ~/.config/quickdrop/config.json..."
 mkdir -p "$CONFIG_DIR"
 chmod 700 "$CONFIG_DIR"
-if [ -f "$TOKEN_FILE" ]; then
-  TOKEN="$(tr -d '[:space:]' < "$TOKEN_FILE")"
-else
-  TOKEN="replace-with-your-token"
-fi
-cat > "$CONFIG_FILE" << EOF
+if [ ! -f "$CONFIG_FILE" ]; then
+  if [ -f "$TOKEN_FILE" ]; then
+    TOKEN="$(tr -d '[:space:]' < "$TOKEN_FILE")"
+  else
+    TOKEN="replace-with-your-token"
+  fi
+  cat > "$CONFIG_FILE" << EOF
 {
   "server_url": "$SERVER_URL",
   "token": "$TOKEN",
   "download_dir": "~/Downloads"
 }
 EOF
+  chmod 600 "$CONFIG_FILE"
+else
+  echo "  已保留现有配置文件（可在应用「设置…」中修改）"
+fi
 chmod 600 "$CONFIG_FILE"
 
 echo "[4/5] 安装访达右键快速操作「发给手机」与命令行 send-phone..."

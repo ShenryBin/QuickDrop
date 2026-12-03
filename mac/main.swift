@@ -2,15 +2,16 @@ import AppKit
 import CryptoKit
 import Foundation
 import Network
+import ServiceManagement
 import SwiftUI
 import UniformTypeIdentifiers
 
 // MARK: - 配置与数据模型
 
 struct AppConfig: Codable {
-    let serverUrl: String
-    let token: String
-    let downloadDir: String
+    var serverUrl: String
+    var token: String
+    var downloadDir: String
 
     enum CodingKeys: String, CodingKey {
         case serverUrl = "server_url"
@@ -27,9 +28,29 @@ struct AppConfig: Codable {
     static var ackedFile: URL { configDir.appendingPathComponent("acked.json") }
     static var historyFile: URL { configDir.appendingPathComponent("history.json") }
 
+    static var empty: AppConfig {
+        AppConfig(serverUrl: "", token: "", downloadDir: "~/Downloads")
+    }
+
+    var isConfigured: Bool {
+        let u = serverUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let t = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !u.isEmpty && !t.isEmpty && t != "replace-with-your-token"
+    }
+
     static func load() throws -> AppConfig {
         let data = try Data(contentsOf: configFile)
         return try JSONDecoder().decode(AppConfig.self, from: data)
+    }
+
+    static func save(_ config: AppConfig) throws {
+        try FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(config)
+        try data.write(to: configFile, options: .atomic)
+        // 收紧配置文件权限，避免本机其他用户读取访问密钥
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configFile.path)
     }
 
     var resolvedDownloadDir: URL {
@@ -170,6 +191,22 @@ final class QuickDropClient {
             throw NSError(domain: "QuickDrop", code: 2, userInfo: [NSLocalizedDescriptionKey: "拉取待收列表失败"])
         }
         return try JSONDecoder().decode(PendingResponse.self, from: data).items
+    }
+
+    /// 供设置窗口「测试连接」按钮使用，返回精确错误提示
+    func testConnection() async throws {
+        let req = try makeRequest(path: "/api/pending?device=mac")
+        let (_, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else {
+            throw NSError(domain: "QuickDrop", code: -1, userInfo: [NSLocalizedDescriptionKey: "服务器无响应"])
+        }
+        if http.statusCode == 200 {
+            return
+        } else if http.statusCode == 401 || http.statusCode == 403 {
+            throw NSError(domain: "QuickDrop", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "访问密钥无效或被拒绝 (HTTP \(http.statusCode))"])
+        } else {
+            throw NSError(domain: "QuickDrop", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "服务器返回异常状态 (HTTP \(http.statusCode))"])
+        }
     }
 
     func ackDrop(id: String) async throws {
@@ -431,6 +468,7 @@ final class AppState: ObservableObject {
     @Published var toastText: String?
     @Published var isDropTargeted = false
     @Published var isZoneHover = false
+    @Published var isPinHover = false
     @Published var hoveredRowId: String?
     @Published var isPinned = false
 
@@ -503,155 +541,162 @@ final class AppState: ObservableObject {
 struct PopoverView: View {
     @ObservedObject var state: AppState
 
-    private let accentMint = Color(red: 0.16, green: 0.72, blue: 0.54)
+    // 统一使用 macOS 原生系统绿，与状态圆点保持一致
+    private let nativeGreen = Color(nsColor: .systemGreen)
 
     var body: some View {
-        VStack(spacing: 0) {
+        VStack(spacing: 10) {
             headerBar
-                .padding(.horizontal, 16)
-                .padding(.top, 14)
-                .padding(.bottom, 12)
+                .padding(.horizontal, 14)
+                .padding(.top, 12)
 
             dropZone
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 12)
                 .padding(.bottom, 12)
-
-            if let toast = state.toastText {
-                HStack(spacing: 6) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(accentMint)
-                    Text(toast)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .lineLimit(1)
-                    Spacer()
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(accentMint.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .padding(.horizontal, 14)
-                .padding(.bottom, 10)
-                .transition(.opacity.combined(with: .move(edge: .top)))
-            }
-
-            Divider().opacity(0.45)
-
-            historySection
-
-            Divider().opacity(0.45)
-
-            footerBar
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
         }
-        .frame(width: 320)
+        .frame(width: 248, height: 164)
     }
 
     private var headerBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 7) {
             Text("QuickDrop")
-                .font(.system(size: 15, weight: .semibold))
+                .font(.system(size: 14, weight: .semibold))
                 .tracking(-0.2)
 
-            statusBadge
+            statusDot
 
             Spacer()
 
-            toolbarIconButton(
-                symbol: state.isPinned ? "pin.fill" : "pin",
-                help: state.isPinned ? "取消固定浮窗" : "固定浮窗（方便连续拖入文件）",
-                active: state.isPinned
-            ) {
+            // 用多层 opacity 叠化实现真正的逐帧渐变（避免 ShapeStyle 硬切）
+            Button {
                 state.onTogglePin?()
-            }
+            } label: {
+                ZStack {
+                    Image(systemName: "pin")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .opacity((state.isPinned || state.isPinHover) ? 0 : 1)
 
-            toolbarIconButton(symbol: "arrow.clockwise", help: "立即检查待收文件") {
-                state.onCheckNow?()
-                state.showToast("已检查待收队列")
-            }
+                    Image(systemName: "pin")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(nativeGreen)
+                        .opacity((!state.isPinned && state.isPinHover) ? 1 : 0)
 
-            toolbarIconButton(symbol: "folder", help: "打开下载目录") {
-                state.onOpenDownloads?()
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(nativeGreen)
+                        .opacity(state.isPinned ? 1 : 0)
+                }
+                .frame(width: 24, height: 24)
+                .contentShape(Rectangle())
+                .animation(.easeInOut(duration: 0.26), value: state.isPinHover)
+                .animation(.easeInOut(duration: 0.26), value: state.isPinned)
             }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .onHover { hovering in
+                state.isPinHover = hovering
+            }
+            .help(state.isPinned ? "取消固定浮窗" : "固定浮窗")
         }
     }
 
-    private var statusBadge: some View {
+    private var statusDot: some View {
+        // 使用 macOS 原生系统语义色，无外发光，贴合系统原生指示灯质感
         let dotColor: Color = state.activeJobs > 0
-            ? Color.blue
-            : (state.isOnline ? accentMint : Color.orange)
-        let label: String = state.activeJobs > 0
-            ? "传输中 \(state.activeJobs)"
-            : (state.isOnline ? "在线" : "重连中")
+            ? Color(nsColor: .systemBlue)
+            : (state.isOnline ? Color(nsColor: .systemGreen) : Color(nsColor: .systemOrange))
+        let tip: String = state.activeJobs > 0
+            ? "传输中 (\(state.activeJobs))"
+            : (state.isOnline ? "已连接" : "重连中")
 
-        return HStack(spacing: 5) {
-            Circle()
-                .fill(dotColor)
-                .frame(width: 6.5, height: 6.5)
-            Text(label)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.secondary)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3.5)
-        .background(Color.primary.opacity(0.06), in: Capsule())
-    }
-
-    private func toolbarIconButton(symbol: String, help: String, active: Bool = false, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(active ? accentMint : .secondary)
-                .frame(width: 26, height: 26)
-                .background(
-                    active ? accentMint.opacity(0.16) : Color.primary.opacity(0.05),
-                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                )
-        }
-        .buttonStyle(.plain)
-        .focusable(false)
-        .help(help)
+        return Circle()
+            .fill(dotColor)
+            .overlay(
+                Circle()
+                    .strokeBorder(Color.black.opacity(0.18), lineWidth: 0.5)
+            )
+            .frame(width: 7.5, height: 7.5)
+            .help(tip)
     }
 
     private var dropZone: some View {
-        let borderColor = state.isDropTargeted
-            ? accentMint
-            : (state.isZoneHover ? Color.primary.opacity(0.32) : Color.primary.opacity(0.16))
-        let fillColor = state.isDropTargeted
-            ? accentMint.opacity(0.11)
-            : (state.isZoneHover ? Color.primary.opacity(0.055) : Color.primary.opacity(0.03))
+        let isSuccess = !state.isDropTargeted && state.activeJobs == 0 && state.toastText != nil
+        let isBusy = !state.isDropTargeted && state.activeJobs > 0
+
+        let borderColor: Color = {
+            if state.isDropTargeted { return nativeGreen.opacity(0.85) }
+            if isSuccess { return nativeGreen.opacity(0.45) }
+            if state.isZoneHover { return Color.primary.opacity(0.24) }
+            return Color.primary.opacity(0.12)
+        }()
+
+        let fillColor: Color = {
+            if state.isDropTargeted { return nativeGreen.opacity(0.12) }
+            if isSuccess { return nativeGreen.opacity(0.07) }
+            if state.isZoneHover { return Color.primary.opacity(0.075) }
+            return Color.primary.opacity(0.045)
+        }()
+
+        let iconBg: Color = {
+            if state.isDropTargeted || isSuccess { return nativeGreen.opacity(0.18) }
+            if isBusy { return Color(nsColor: .systemBlue).opacity(0.16) }
+            return Color.primary.opacity(0.075)
+        }()
+
+        let iconFg: Color = {
+            if state.isDropTargeted || isSuccess { return nativeGreen }
+            if isBusy { return Color(nsColor: .systemBlue) }
+            return .primary
+        }()
+
+        let symbolName: String = {
+            if state.isDropTargeted { return "arrow.down.doc.fill" }
+            if isBusy { return "arrow.up" }
+            if isSuccess { return "checkmark" }
+            return "arrow.up"
+        }()
+
+        let titleText: String = {
+            if state.isDropTargeted { return "松手发送" }
+            if isBusy { return "发送中…" }
+            if isSuccess { return "已发送" }
+            return "拖入或点选"
+        }()
 
         return Button {
             state.onPickFiles?()
         } label: {
-            VStack(spacing: 7) {
+            VStack(spacing: 10) {
                 ZStack {
                     Circle()
-                        .fill(state.isDropTargeted ? accentMint.opacity(0.2) : Color.primary.opacity(0.08))
-                        .frame(width: 34, height: 34)
-                    Image(systemName: state.isDropTargeted ? "arrow.down.doc.fill" : "arrow.up")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(state.isDropTargeted ? accentMint : .primary)
+                        .fill(iconBg)
+                        .frame(width: 38, height: 38)
+                        .overlay(
+                            Circle()
+                                .strokeBorder(iconFg.opacity(0.14), lineWidth: 0.75)
+                        )
+                    Image(systemName: symbolName)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(iconFg)
                 }
 
-                Text(state.isDropTargeted ? "松手立即发给手机" : "拖入文件发给手机")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.primary)
-
-                Text("或点击选择文件 · 支持多选与大文件")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                Text(titleText)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(state.isDropTargeted || isSuccess ? nativeGreen : .secondary)
+                    .lineLimit(1)
             }
+            .padding(.horizontal, 12)
             .frame(maxWidth: .infinity)
-            .frame(height: 108)
-            .background(fillColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .frame(height: 106)
+            .background(fillColor, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(style: StrokeStyle(lineWidth: 1.2, dash: [5, 4]))
-                    .foregroundStyle(borderColor)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(borderColor, lineWidth: state.isDropTargeted ? 1.5 : 1.0)
             )
             .scaleEffect(state.isDropTargeted ? 1.015 : 1.0)
             .animation(.easeOut(duration: 0.16), value: state.isDropTargeted)
+            .animation(.easeOut(duration: 0.16), value: state.isZoneHover)
         }
         .buttonStyle(.plain)
         .focusable(false)
@@ -660,121 +705,6 @@ struct PopoverView: View {
         }
         .onDrop(of: [UTType.fileURL], isTargeted: $state.isDropTargeted) { providers in
             handleDropProviders(providers)
-        }
-    }
-
-    private var historySection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("最近记录")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if !state.history.isEmpty {
-                    Button("清空") {
-                        state.clearHistory()
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.tertiary)
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 10)
-
-            if state.history.isEmpty {
-                VStack(spacing: 6) {
-                    Image(systemName: "tray")
-                        .font(.system(size: 18, weight: .light))
-                        .foregroundStyle(.tertiary)
-                    Text("手机分享「发给电脑」后自动落入下载目录")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 24)
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 2) {
-                        ForEach(state.history.prefix(12)) { rec in
-                            historyRow(rec)
-                        }
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.bottom, 8)
-                }
-                .frame(maxHeight: 224)
-            }
-        }
-    }
-
-    private func historyRow(_ rec: HistoryRecord) -> some View {
-        let isIncoming = rec.direction == "in"
-        let isHovered = state.hoveredRowId == rec.id
-        let canReveal = rec.localURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
-
-        return Button {
-            if let url = rec.localURL, canReveal {
-                state.onRevealFile?(url)
-            }
-        } label: {
-            HStack(spacing: 10) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(isIncoming ? accentMint.opacity(0.14) : Color.primary.opacity(0.08))
-                        .frame(width: 28, height: 28)
-                    Image(systemName: isIncoming ? "arrow.down" : "arrow.up")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(isIncoming ? accentMint : .primary)
-                }
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(rec.filename)
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-
-                    let dirLabel = isIncoming ? "来自手机" : "发往手机"
-                    Text("\(dirLabel) · \(rec.sizeText) · \(rec.timeText)")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                }
-
-                Spacer(minLength: 4)
-
-                if canReveal {
-                    Image(systemName: "arrow.up.right.square")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(isHovered ? .primary : .tertiary)
-                }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(
-                isHovered ? Color.primary.opacity(0.06) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { h in
-            state.hoveredRowId = h ? rec.id : (state.hoveredRowId == rec.id ? nil : state.hoveredRowId)
-        }
-    }
-
-    private var footerBar: some View {
-        HStack {
-            Text("自动保存至 ~/Downloads")
-                .font(.system(size: 11))
-                .foregroundStyle(.tertiary)
-            Spacer()
-            Button("退出") {
-                state.onQuit?()
-            }
-            .buttonStyle(.plain)
-            .font(.system(size: 11.5, weight: .medium))
-            .foregroundStyle(.secondary)
         }
     }
 
@@ -799,6 +729,177 @@ struct PopoverView: View {
             }
         }
         return !providers.isEmpty
+    }
+}
+
+// MARK: - 原生设置窗口状态与界面
+
+@MainActor
+final class SettingsState: ObservableObject {
+    @Published var serverUrl: String = ""
+    @Published var token: String = ""
+    @Published var showToken: Bool = false
+    @Published var downloadDir: String = "~/Downloads"
+    @Published var launchAtLogin: Bool = false
+    @Published var isTesting: Bool = false
+    @Published var statusMessage: String?
+    @Published var statusIsError: Bool = false
+
+    var onPickFolder: (() -> Void)?
+    var onOpenFolder: (() -> Void)?
+    var onCheckNow: (() -> Void)?
+    var onTestConnection: (() -> Void)?
+    var onSave: (() -> Void)?
+    var onToggleLaunchAtLogin: ((Bool) -> Void)?
+    var onQuit: (() -> Void)?
+
+    func load(from config: AppConfig, launchAtLogin: Bool) {
+        self.serverUrl = config.serverUrl
+        self.token = config.token == "replace-with-your-token" ? "" : config.token
+        self.downloadDir = config.downloadDir.isEmpty ? "~/Downloads" : config.downloadDir
+        self.launchAtLogin = launchAtLogin
+        self.statusMessage = nil
+        self.statusIsError = false
+    }
+
+    func setStatus(_ message: String, isError: Bool) {
+        statusMessage = message
+        statusIsError = isError
+    }
+}
+
+struct SettingsView: View {
+    @ObservedObject var state: SettingsState
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Form {
+                Section("服务连接") {
+                    TextField("服务器地址", text: $state.serverUrl, prompt: Text("https://drop.example.com"))
+                        .textFieldStyle(.roundedBorder)
+
+                    HStack(spacing: 6) {
+                        if state.showToken {
+                            TextField("访问密钥", text: $state.token, prompt: Text("粘贴 64 位访问密钥"))
+                                .textFieldStyle(.roundedBorder)
+                        } else {
+                            SecureField("访问密钥", text: $state.token, prompt: Text("粘贴 64 位访问密钥"))
+                                .textFieldStyle(.roundedBorder)
+                        }
+
+                        Button {
+                            state.showToken.toggle()
+                        } label: {
+                            Image(systemName: state.showToken ? "eye.slash" : "eye")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 24, height: 22)
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                        .help(state.showToken ? "隐藏密钥" : "显示密钥")
+                    }
+
+                    HStack(spacing: 8) {
+                        if state.isTesting {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("正在测试连接…")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        } else if let msg = state.statusMessage {
+                            Image(systemName: state.statusIsError ? "xmark.circle.fill" : "checkmark.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(state.statusIsError ? Color(nsColor: .systemRed) : Color(nsColor: .systemGreen))
+                            Text(msg)
+                                .font(.system(size: 12))
+                                .foregroundStyle(state.statusIsError ? Color(nsColor: .systemRed) : .secondary)
+                                .lineLimit(1)
+                        }
+
+                        Spacer()
+
+                        Button("测试连接") {
+                            state.onTestConnection?()
+                        }
+                        .disabled(state.isTesting)
+
+                        Button("保存并重连") {
+                            state.onSave?()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(state.isTesting)
+                    }
+                    .padding(.top, 2)
+                }
+
+                Section("文件接收") {
+                    HStack(spacing: 8) {
+                        Text("保存目录")
+                        Spacer()
+                        Text(state.downloadDir)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: 190, alignment: .trailing)
+                        Button("更改…") {
+                            state.onPickFolder?()
+                        }
+                        Button("打开") {
+                            state.onOpenFolder?()
+                        }
+                    }
+
+                    HStack {
+                        Text("待收队列")
+                        Spacer()
+                        Button("立即检查待收文件") {
+                            state.onCheckNow?()
+                        }
+                    }
+                }
+
+                Section("通用") {
+                    Toggle("开机自动启动", isOn: Binding(
+                        get: { state.launchAtLogin },
+                        set: { newValue in state.onToggleLaunchAtLogin?(newValue) }
+                    ))
+                }
+            }
+            .formStyle(.grouped)
+
+            Divider()
+
+            HStack {
+                Text("QuickDrop")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("退出 QuickDrop") {
+                    state.onQuit?()
+                }
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 10)
+        }
+        .frame(width: 470, height: 455)
+    }
+}
+
+/// 点击窗口非输入区域时自动取消输入框焦点，避免蓝框一直停留
+final class SettingsWindow: NSWindow {
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown, let contentView = contentView {
+            let point = contentView.convert(event.locationInWindow, from: nil)
+            let hit = contentView.hitTest(point)
+            let isTextInput = (hit is NSTextView) || (hit is NSTextField) || (hit?.superview is NSTextField)
+            if !isTextInput {
+                makeFirstResponder(nil)
+            }
+        }
+        super.sendEvent(event)
     }
 }
 
@@ -850,10 +951,12 @@ final class StatusDragView: NSView {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
-    private var config: AppConfig!
-    private var client: QuickDropClient!
-    private var watcher: SSEWatcher!
+    private var settingsWindow: NSWindow?
+    private var config: AppConfig = .empty
+    private var client: QuickDropClient?
+    private var watcher: SSEWatcher?
     private var appState: AppState!
+    private var settingsState: SettingsState!
     private var clickOutsideMonitor: Any?
 
     private let ackStore = AckStore()
@@ -862,27 +965,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let inflightLock = NSLock()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        do {
-            config = try AppConfig.load()
-        } catch {
-            sendSystemNotification(title: "QuickDrop 配置缺失", body: "请检查 ~/.config/quickdrop/config.json")
-            NSApp.terminate(nil)
-            return
+        if let loaded = try? AppConfig.load() {
+            config = loaded
+        } else {
+            config = .empty
         }
 
-        client = QuickDropClient(config: config)
         Task { @MainActor in
+            self.setupMainMenu()
             self.appState = AppState()
+            self.settingsState = SettingsState()
             self.bindStateActions()
+            self.bindSettingsActions()
             self.setupPopover()
             self.setupStatusBar()
-            self.setupWatcher()
             self.setupSystemObservers()
+
+            if self.config.isConfigured {
+                self.startNetworkServices(with: self.config)
+            } else {
+                // 首次启动未配置时自动弹出设置窗口，避免直接退出
+                self.openSettingsWindow()
+            }
         }
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
         sendFilesToPhone(urls)
+    }
+
+    /// 为 LSUIElement 菜单栏应用补齐标准编辑快捷键，使设置窗口支持 Cmd+C/V/X/A/W
+    @MainActor
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        appMenu.addItem(withTitle: "退出 QuickDrop", action: #selector(menuQuit), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        NSApp.mainMenu = mainMenu
     }
 
     @MainActor
@@ -900,11 +1034,179 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor
+    private func bindSettingsActions() {
+        settingsState.onPickFolder = { [weak self] in self?.pickDownloadFolder() }
+        settingsState.onOpenFolder = { [weak self] in self?.openDownloadDir() }
+        settingsState.onCheckNow = { [weak self] in
+            guard let self = self else { return }
+            guard self.client != nil else {
+                self.settingsState.setStatus("请先保存服务器配置", isError: true)
+                return
+            }
+            self.manualCheckPending()
+            self.settingsState.setStatus("已触发检查待收队列", isError: false)
+        }
+        settingsState.onTestConnection = { [weak self] in self?.testSettingsConnection() }
+        settingsState.onSave = { [weak self] in self?.saveSettingsAndReconnect() }
+        settingsState.onToggleLaunchAtLogin = { [weak self] enabled in self?.setLaunchAtLogin(enabled) }
+        settingsState.onQuit = { [weak self] in self?.quitApp() }
+    }
+
+    @MainActor
+    private func openSettingsWindow() {
+        closePopover()
+        let launchEnabled = (SMAppService.mainApp.status == .enabled)
+        settingsState.load(from: config, launchAtLogin: launchEnabled)
+
+        if let win = settingsWindow {
+            NSApp.activate(ignoringOtherApps: true)
+            win.makeKeyAndOrderFront(nil)
+            win.makeFirstResponder(nil)
+            return
+        }
+
+        let hosting = NSHostingController(rootView: SettingsView(state: settingsState))
+        let win = SettingsWindow(contentViewController: hosting)
+        win.title = "QuickDrop 设置"
+        win.styleMask = [.titled, .closable, .miniaturizable]
+        win.isReleasedWhenClosed = false
+        win.center()
+        settingsWindow = win
+
+        NSApp.activate(ignoringOtherApps: true)
+        win.makeKeyAndOrderFront(nil)
+        win.makeFirstResponder(nil)
+    }
+
+    @MainActor
+    private func pickDownloadFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "选择目录"
+        panel.directoryURL = config.resolvedDownloadDir
+        if panel.runModal() == .OK, let url = panel.url {
+            let home = FileManager.default.homeDirectoryForCurrentUser.path
+            let displayPath = url.path.hasPrefix(home) ? ("~" + url.path.dropFirst(home.count)) : url.path
+            settingsState.downloadDir = displayPath
+            config.downloadDir = displayPath
+            try? AppConfig.save(config)
+            if config.isConfigured {
+                client = QuickDropClient(config: config)
+            }
+            settingsState.setStatus("保存目录已更新", isError: false)
+        }
+    }
+
+    @MainActor
+    private func testSettingsConnection() {
+        let urlStr = settingsState.serverUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tokenStr = settingsState.token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !urlStr.isEmpty, !tokenStr.isEmpty else {
+            settingsState.setStatus("请先填写服务器地址和访问密钥", isError: true)
+            return
+        }
+
+        let candidate = AppConfig(serverUrl: urlStr, token: tokenStr, downloadDir: settingsState.downloadDir)
+        let testClient = QuickDropClient(config: candidate)
+        settingsState.isTesting = true
+        settingsState.statusMessage = nil
+
+        Task {
+            do {
+                try await testClient.testConnection()
+                await MainActor.run {
+                    self.settingsState.isTesting = false
+                    self.settingsState.setStatus("连接成功，密钥有效", isError: false)
+                }
+            } catch {
+                await MainActor.run {
+                    self.settingsState.isTesting = false
+                    self.settingsState.setStatus(error.localizedDescription, isError: true)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func saveSettingsAndReconnect() {
+        let urlStr = settingsState.serverUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tokenStr = settingsState.token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dirStr = settingsState.downloadDir.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard !urlStr.isEmpty, !tokenStr.isEmpty else {
+            settingsState.setStatus("服务器地址和访问密钥不能为空", isError: true)
+            return
+        }
+
+        let newConfig = AppConfig(
+            serverUrl: urlStr,
+            token: tokenStr,
+            downloadDir: dirStr.isEmpty ? "~/Downloads" : dirStr
+        )
+
+        do {
+            try AppConfig.save(newConfig)
+            config = newConfig
+            startNetworkServices(with: newConfig)
+            settingsState.setStatus("已保存并重新连接", isError: false)
+        } catch {
+            settingsState.setStatus("保存失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    @MainActor
+    private func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            settingsState.launchAtLogin = (SMAppService.mainApp.status == .enabled)
+        } catch {
+            settingsState.launchAtLogin = (SMAppService.mainApp.status == .enabled)
+            settingsState.setStatus("登录项切换失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    @MainActor
+    private func startNetworkServices(with cfg: AppConfig) {
+        watcher?.stop()
+        watcher = nil
+        appState.isOnline = false
+        updateIcon(isOnline: false, activeJobs: appState.activeJobs)
+
+        client = QuickDropClient(config: cfg)
+        let newWatcher = SSEWatcher(config: cfg)
+        newWatcher.onStatusChange = { [weak self] online in
+            Task { @MainActor in
+                guard let self = self else { return }
+                self.appState.isOnline = online
+                self.updateIcon(isOnline: online, activeJobs: self.appState.activeJobs)
+            }
+        }
+        newWatcher.onConnected = { [weak self] in
+            self?.syncPendingDrops()
+        }
+        newWatcher.onDropEvent = { [weak self] item in
+            self?.handleIncomingDrop(item)
+        }
+        watcher = newWatcher
+        newWatcher.start()
+    }
+
+    @MainActor
     private func setupPopover() {
+        let size = NSSize(width: 248, height: 164)
+        let hosting = NSHostingController(rootView: PopoverView(state: appState))
+        hosting.preferredContentSize = size
         popover = NSPopover()
         popover.behavior = .transient
         popover.animates = true
-        popover.contentViewController = NSHostingController(rootView: PopoverView(state: appState))
+        popover.contentSize = size
+        popover.contentViewController = hosting
     }
 
     @MainActor
@@ -962,6 +1264,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func openPopoverForDrag() {
         guard let button = statusItem.button, !popover.isShown else { return }
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        popover.contentViewController?.view.window?.makeFirstResponder(nil)
         if !appState.isPinned {
             installOutsideMonitor()
         }
@@ -995,6 +1298,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.activate(ignoringOtherApps: true)
             popover.behavior = appState.isPinned ? .applicationDefined : .transient
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            popover.contentViewController?.view.window?.makeFirstResponder(nil)
             if !appState.isPinned {
                 installOutsideMonitor()
             }
@@ -1024,6 +1328,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(openItem)
 
         menu.addItem(.separator())
+
+        let settingsItem = NSMenuItem(title: "设置…", action: #selector(menuOpenSettings), keyEquivalent: ",")
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+
         let quitItem = NSMenuItem(title: "退出 QuickDrop", action: #selector(menuQuit), keyEquivalent: "")
         quitItem.target = self
         menu.addItem(quitItem)
@@ -1036,25 +1345,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func menuPickFiles() { Task { @MainActor in pickAndSendFiles() } }
     @objc private func menuCheckPending() { manualCheckPending() }
     @objc private func menuOpenDownloads() { openDownloadDir() }
+    @objc private func menuOpenSettings() { Task { @MainActor in openSettingsWindow() } }
     @objc private func menuQuit() { quitApp() }
-
-    private func setupWatcher() {
-        watcher = SSEWatcher(config: config)
-        watcher.onStatusChange = { [weak self] online in
-            Task { @MainActor in
-                guard let self = self else { return }
-                self.appState.isOnline = online
-                self.updateIcon(isOnline: online, activeJobs: self.appState.activeJobs)
-            }
-        }
-        watcher.onConnected = { [weak self] in
-            self?.syncPendingDrops()
-        }
-        watcher.onDropEvent = { [weak self] item in
-            self?.handleIncomingDrop(item)
-        }
-        watcher.start()
-    }
 
     private func setupSystemObservers() {
         NSWorkspace.shared.notificationCenter.addObserver(
@@ -1063,7 +1355,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             queue: .main
         ) { [weak self] _ in
             logMsg("系统唤醒，触发重连并补拉")
-            self?.watcher.reconnectNow()
+            self?.watcher?.reconnectNow()
         }
 
         var lastSatisfied = false
@@ -1071,7 +1363,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let nowSatisfied = (path.status == .satisfied)
             if nowSatisfied && !lastSatisfied {
                 logMsg("网络恢复，触发重连并补拉")
-                DispatchQueue.main.async { self?.watcher.reconnectNow() }
+                DispatchQueue.main.async { self?.watcher?.reconnectNow() }
             }
             lastSatisfied = nowSatisfied
         }
@@ -1079,6 +1371,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func syncPendingDrops() {
+        guard let client = self.client else { return }
         Task {
             do {
                 let items = try await client.fetchPending(device: "mac")
@@ -1104,6 +1397,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handleIncomingDrop(_ item: DropItem) {
+        guard let client = self.client else { return }
         guard tryAcquireInflight(item.id) else { return }
         Task {
             defer { self.releaseInflight(item.id) }
@@ -1142,6 +1436,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func sendFilesToPhone(_ urls: [URL]) {
+        guard let client = self.client else {
+            Task { @MainActor in
+                self.openSettingsWindow()
+                self.settingsState.setStatus("请先填写服务器地址和访问密钥", isError: true)
+            }
+            return
+        }
         let regularFiles = urls.filter { url in
             var isDir: ObjCBool = false
             return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && !isDir.boolValue
@@ -1196,7 +1497,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func manualCheckPending() {
-        watcher.reconnectNow()
+        watcher?.reconnectNow()
         syncPendingDrops()
     }
 
@@ -1206,7 +1507,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func quitApp() {
-        watcher.stop()
+        watcher?.stop()
         NSApp.terminate(nil)
     }
 }

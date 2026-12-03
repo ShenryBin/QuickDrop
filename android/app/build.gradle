@@ -2,17 +2,21 @@ plugins {
     id "com.android.application"
 }
 
+def isPublicRelease = project.hasProperty("publicRelease") && project.property("publicRelease").toString().toBoolean()
+
 def tokenFile = rootProject.file("../.token")
-def defaultToken = tokenFile.isFile() ? tokenFile.getText("UTF-8").trim() : ""
+def defaultToken = (!isPublicRelease && tokenFile.isFile()) ? tokenFile.getText("UTF-8").trim() : ""
 
 def envLocalFile = rootProject.file("../.env.local")
 def envLocalProps = new Properties()
-if (envLocalFile.isFile()) {
+if (!isPublicRelease && envLocalFile.isFile()) {
     envLocalFile.withInputStream { envLocalProps.load(it) }
 }
-def defaultServer = System.getenv("QUICKDROP_URL")
-        ?: envLocalProps.getProperty("QUICKDROP_URL", "").trim()
-        ?: "https://drop.example.com"
+def defaultServer = isPublicRelease
+        ? "https://drop.example.com"
+        : (System.getenv("QUICKDROP_URL")
+            ?: envLocalProps.getProperty("QUICKDROP_URL", "").trim()
+            ?: "https://drop.example.com")
 
 android {
     namespace "com.henry.quickdrop"
@@ -22,8 +26,8 @@ android {
         applicationId "com.henry.quickdrop"
         minSdk 29
         targetSdk 35
-        versionCode 2
-        versionName "1.1.0"
+        versionCode 9
+        versionName "1.2.6"
 
         buildConfigField "String", "DEFAULT_SERVER_URL", "\"${defaultServer}\""
         buildConfigField "String", "DEFAULT_TOKEN", "\"${defaultToken}\""

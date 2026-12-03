@@ -7,14 +7,14 @@
     <!-- 左向上圆润箭头（纯白，处于 66dp 自适应图标安全区内） -->
     <path
         android:pathData="M43,68 L43,40 M34,49 L43,40 L52,49"
-        android:strokeColor="#F8FAFC"
+        android:strokeColor="#FFFFFF"
         android:strokeWidth="5.4"
         android:strokeLineCap="round"
         android:strokeLineJoin="round" />
-    <!-- 右向下圆润箭头（低饱和松石绿，与 Mac 端 AppIcon 完全统一） -->
+    <!-- 右向下圆润箭头（与双端系统绿统一） -->
     <path
         android:pathData="M65,40 L65,68 M56,59 L65,68 L74,59"
-        android:strokeColor="#3DCC9E"
+        android:strokeColor="#30D158"
         android:strokeWidth="5.4"
         android:strokeLineCap="round"
         android:strokeLineJoin="round" />
