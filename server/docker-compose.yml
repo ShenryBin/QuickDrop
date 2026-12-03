@@ -1,14 +1,14 @@
 services:
   quickdrop:
-    build: .
+    image: ghcr.io/shenrybin/quickdrop:latest
     container_name: quickdrop
     restart: unless-stopped
     ports:
-      # 只监听环回地址，通过本机 cloudflared 隧道对外提供 HTTPS，不直接暴露明文端口
+      # 默认仅监听本机回环端口，建议配合 Cloudflare Tunnel / Caddy / Nginx 反代为 HTTPS
       - "127.0.0.1:18420:18420"
-    env_file:
-      - .env
     environment:
+      # 留空则首次启动自动生成 64 位密钥并持久化到 ./data/.token（通过 docker logs quickdrop 查看）
+      QUICKDROP_TOKEN: "${QUICKDROP_TOKEN:-}"
       QUICKDROP_DATA_DIR: /data
       QUICKDROP_MAX_FILE_MB: "1024"
       QUICKDROP_MAX_TOTAL_MB: "2048"

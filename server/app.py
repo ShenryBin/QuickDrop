@@ -15,6 +15,7 @@ import json
 import mimetypes
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import time
@@ -710,9 +711,37 @@ async def on_cleanup(app: web.Application) -> None:
     app["db"].close()
 
 
+def load_or_create_token() -> str:
+    """加载访问密钥：优先环境变量，其次持久化文件 /data/.token，都不存在则自动生成。"""
+    env_token = os.environ.get("QUICKDROP_TOKEN", "").strip()
+    if env_token:
+        return env_token
+
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    token_file = DATA_DIR / ".token"
+    if token_file.is_file():
+        saved = token_file.read_text(encoding="utf-8").strip()
+        if saved:
+            print(f"[QuickDrop] 已从 {token_file} 加载访问密钥", flush=True)
+            return saved
+
+    generated = secrets.token_hex(32)
+    token_file.write_text(generated + "\n", encoding="utf-8")
+    try:
+        os.chmod(token_file, 0o600)
+    except OSError:
+        pass
+    print("=" * 64, flush=True)
+    print(f"[QuickDrop] 首次启动已自动生成访问密钥并保存至 {token_file}：", flush=True)
+    print(f"QUICKDROP_TOKEN={generated}", flush=True)
+    print("请将该密钥填入 macOS 与 Android 客户端设置中。", flush=True)
+    print("=" * 64, flush=True)
+    return generated
+
+
 def create_app() -> web.Application:
-    if not AUTH_TOKEN:
-        raise RuntimeError("必须设置环境变量 QUICKDROP_TOKEN")
+    global AUTH_TOKEN
+    AUTH_TOKEN = load_or_create_token()
     app = web.Application(middlewares=[auth_middleware], client_max_size=0)
     app["db"] = init_storage()
     app.on_startup.append(on_startup)
