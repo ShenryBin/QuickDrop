@@ -2,6 +2,7 @@
 .token
 .env
 .env.local
+GEMINI.md
 server/.env
 server/data/
 
