@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 左向上圆润箭头（纯白，处于 66dp 自适应图标安全区内） -->
+    <path
+        android:pathData="M43,68 L43,40 M34,49 L43,40 L52,49"
+        android:strokeColor="#F8FAFC"
+        android:strokeWidth="5.4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- 右向下圆润箭头（低饱和松石绿，与 Mac 端 AppIcon 完全统一） -->
+    <path
+        android:pathData="M65,40 L65,68 M56,59 L65,68 L74,59"
+        android:strokeColor="#3DCC9E"
+        android:strokeWidth="5.4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

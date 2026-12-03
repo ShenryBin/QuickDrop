@@ -1,0 +1,20 @@
+services:
+  quickdrop:
+    build: .
+    container_name: quickdrop
+    restart: unless-stopped
+    ports:
+      # 只监听环回地址，通过本机 cloudflared 隧道对外提供 HTTPS，不直接暴露明文端口
+      - "127.0.0.1:18420:18420"
+    env_file:
+      - .env
+    environment:
+      QUICKDROP_DATA_DIR: /data
+      QUICKDROP_MAX_FILE_MB: "1024"
+      QUICKDROP_MAX_TOTAL_MB: "2048"
+      QUICKDROP_EXPIRE_DAYS: "7"
+      QUICKDROP_HOST: 0.0.0.0
+      QUICKDROP_PORT: "18420"
+    volumes:
+      - ./data:/data
+    mem_limit: 128m

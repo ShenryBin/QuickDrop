@@ -1,0 +1,417 @@
+package com.henry.quickdrop;
+
+import android.content.ContentResolver;
+import android.content.ContentValues;
+import android.content.Context;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.Environment;
+import android.provider.MediaStore;
+import android.provider.OpenableColumns;
+import android.webkit.MimeTypeMap;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+import java.util.UUID;
+
+/**
+ * QuickDrop 网络传输客户端：
+ * - 上传支持 <= 20 MB 单次直传与 > 20 MB 自动分片（突破 Cloudflare 100 MB 限制）
+ * - 下载直接写入系统 MediaStore.Downloads（先 IS_PENDING=1 校验 SHA-256，校验通过再原子可见）
+ */
+public final class QuickDropClient {
+    private static final long CHUNK_THRESHOLD = 20L * 1024 * 1024;
+    private static final int IO_BUFFER = 64 * 1024;
+
+    public static final class DropItem {
+        public final String id;
+        public final String filename;
+        public final long size;
+        public final String sha256;
+        public final String mime;
+
+        public DropItem(String id, String filename, long size, String sha256, String mime) {
+            this.id = id;
+            this.filename = filename;
+            this.size = size;
+            this.sha256 = sha256;
+            this.mime = mime;
+        }
+
+        public static DropItem fromJson(JSONObject o) {
+            return new DropItem(
+                    o.optString("id", ""),
+                    o.optString("filename", "unknown"),
+                    o.optLong("size", 0),
+                    o.optString("sha256", ""),
+                    o.optString("mime", "application/octet-stream")
+            );
+        }
+    }
+
+    public static final class SavedFile {
+        public final Uri uri;
+        public final String filename;
+        public final String mime;
+
+        public SavedFile(Uri uri, String filename, String mime) {
+            this.uri = uri;
+            this.filename = filename;
+            this.mime = mime;
+        }
+    }
+
+    public static final class StagedUpload {
+        public final String localPath;
+        public final String filename;
+        public final String mime;
+
+        public StagedUpload(String localPath, String filename, String mime) {
+            this.localPath = localPath;
+            this.filename = filename;
+            this.mime = mime;
+        }
+    }
+
+    private final Context ctx;
+
+    public QuickDropClient(Context ctx) {
+        this.ctx = ctx.getApplicationContext();
+    }
+
+    private String baseUrl() {
+        String u = Prefs.getServerUrl(ctx);
+        while (u.endsWith("/")) {
+            u = u.substring(0, u.length() - 1);
+        }
+        return u;
+    }
+
+    private HttpURLConnection openConn(String path, String method, int readTimeoutMs) throws IOException {
+        URL url = new URL(baseUrl() + path);
+        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        conn.setRequestMethod(method);
+        conn.setConnectTimeout(15_000);
+        conn.setReadTimeout(readTimeoutMs);
+        conn.setRequestProperty("Authorization", "Bearer " + Prefs.getToken(ctx));
+        conn.setRequestProperty("User-Agent", "QuickDrop/1.0");
+        return conn;
+    }
+
+    /**
+     * 先把系统分享过来的 Content Uri 拷贝到私有缓存目录，避免原 App 回收临时 URI 权限导致上传中断。
+     */
+    public static StagedUpload stageUriToCache(Context ctx, Uri uri) throws IOException {
+        ContentResolver cr = ctx.getContentResolver();
+        String mime = cr.getType(uri);
+        if (mime == null || mime.isEmpty()) {
+            mime = "application/octet-stream";
+        }
+        String filename = queryFilename(cr, uri, mime);
+
+        File outbox = new File(ctx.getCacheDir(), "outbox");
+        if (!outbox.exists()) {
+            outbox.mkdirs();
+        }
+        File temp = new File(outbox, UUID.randomUUID().toString() + ".tmp");
+        try (InputStream in = cr.openInputStream(uri);
+             OutputStream out = new FileOutputStream(temp)) {
+            if (in == null) {
+                throw new IOException("无法读取所选文件");
+            }
+            byte[] buf = new byte[IO_BUFFER];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                out.write(buf, 0, n);
+            }
+        } catch (IOException e) {
+            temp.delete();
+            throw e;
+        }
+        return new StagedUpload(temp.getAbsolutePath(), filename, mime);
+    }
+
+    private static String queryFilename(ContentResolver cr, Uri uri, String mime) {
+        String name = null;
+        try (Cursor c = cr.query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (idx >= 0) {
+                    name = c.getString(idx);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        if (name == null || name.trim().isEmpty()) {
+            String ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime);
+            String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+            name = (ext != null && !ext.isEmpty()) ? ("share_" + stamp + "." + ext) : ("share_" + stamp);
+        }
+        return name.trim();
+    }
+
+    public List<DropItem> fetchPending() throws Exception {
+        HttpURLConnection conn = openConn("/api/pending?device=phone", "GET", 20_000);
+        try {
+            int code = conn.getResponseCode();
+            if (code != 200) {
+                throw new IOException("拉取列表失败 HTTP " + code);
+            }
+            String body = readAllUtf8(conn.getInputStream());
+            JSONObject obj = new JSONObject(body);
+            JSONArray arr = obj.optJSONArray("items");
+            List<DropItem> list = new ArrayList<>();
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    list.add(DropItem.fromJson(arr.getJSONObject(i)));
+                }
+            }
+            return list;
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    public HttpURLConnection openSseConnection() throws IOException {
+        HttpURLConnection conn = openConn("/api/events?device=phone", "GET", 45_000);
+        conn.setRequestProperty("Accept", "text/event-stream");
+        conn.setUseCaches(false);
+        return conn;
+    }
+
+    public void ackDrop(String id) throws IOException {
+        HttpURLConnection conn = openConn("/api/ack/" + id, "POST", 15_000);
+        try {
+            conn.setDoOutput(true);
+            conn.setFixedLengthStreamingMode(0);
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) {
+                throw new IOException("签收失败 HTTP " + code);
+            }
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    /**
+     * 流式下载文件并原子写入手机系统 Download 目录（MediaStore.Downloads）。
+     */
+    public SavedFile downloadToDownloads(DropItem item) throws Exception {
+        ContentResolver cr = ctx.getContentResolver();
+        String mime = (item.mime == null || item.mime.isEmpty()) ? guessMime(item.filename) : item.mime;
+
+        ContentValues values = new ContentValues();
+        values.put(MediaStore.Downloads.DISPLAY_NAME, item.filename);
+        values.put(MediaStore.Downloads.MIME_TYPE, mime);
+        values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+        values.put(MediaStore.Downloads.IS_PENDING, 1);
+
+        Uri destUri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+        if (destUri == null) {
+            throw new IOException("无法在下载目录创建文件");
+        }
+
+        HttpURLConnection conn = openConn("/api/files/" + item.id, "GET", 60_000);
+        try {
+            int code = conn.getResponseCode();
+            if (code != 200) {
+                throw new IOException("下载失败 HTTP " + code);
+            }
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            try (InputStream in = new BufferedInputStream(conn.getInputStream());
+                 OutputStream out = cr.openOutputStream(destUri)) {
+                if (out == null) {
+                    throw new IOException("无法打开输出流");
+                }
+                byte[] buf = new byte[IO_BUFFER];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                    md.update(buf, 0, n);
+                }
+                out.flush();
+            }
+
+            String actualSha = bytesToHex(md.digest());
+            if (!item.sha256.isEmpty() && !actualSha.equalsIgnoreCase(item.sha256)) {
+                throw new IOException("文件完整性校验失败");
+            }
+
+            // 校验通过后才取消 pending 标记，此时系统下载目录、相册、微信立刻可见
+            ContentValues done = new ContentValues();
+            done.put(MediaStore.Downloads.IS_PENDING, 0);
+            cr.update(destUri, done, null, null);
+            return new SavedFile(destUri, item.filename, mime);
+        } catch (Exception e) {
+            cr.delete(destUri, null, null);
+            throw e;
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    /**
+     * 上传缓存文件发往 Mac（<= 20 MB 单次直传，> 20 MB 自动 20 MB 分片）。
+     */
+    public void uploadFileToMac(File file, String filename, String mime) throws Exception {
+        long size = file.length();
+        String sha256 = sha256OfFile(file);
+        String safeMime = (mime == null || mime.isEmpty()) ? "application/octet-stream" : mime;
+
+        if (size <= CHUNK_THRESHOLD) {
+            HttpURLConnection conn = openConn("/api/upload?target=mac", "POST", 120_000);
+            try {
+                conn.setDoOutput(true);
+                conn.setFixedLengthStreamingMode(size);
+                conn.setRequestProperty("Content-Type", safeMime);
+                conn.setRequestProperty("X-Filename", URLEncoder.encode(filename, "UTF-8").replace("+", "%20"));
+                conn.setRequestProperty("X-Sha256", sha256);
+
+                try (InputStream in = new BufferedInputStream(new FileInputStream(file));
+                     OutputStream out = conn.getOutputStream()) {
+                    byte[] buf = new byte[IO_BUFFER];
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        out.write(buf, 0, n);
+                    }
+                    out.flush();
+                }
+
+                int code = conn.getResponseCode();
+                if (code != 201) {
+                    throw new IOException("上传失败 HTTP " + code);
+                }
+                return;
+            } finally {
+                conn.disconnect();
+            }
+        }
+
+        // 大文件走分片上传
+        JSONObject initPayload = new JSONObject();
+        initPayload.put("target", "mac");
+        initPayload.put("filename", filename);
+        initPayload.put("size", size);
+        initPayload.put("mime", safeMime);
+        JSONObject initResp = postJson("/api/uploads/init", initPayload, 201);
+        String uploadId = initResp.getString("upload_id");
+        int chunkSize = initResp.optInt("chunk_size", (int) CHUNK_THRESHOLD);
+
+        int partIdx = 0;
+        long offset = 0;
+        try (InputStream in = new BufferedInputStream(new FileInputStream(file))) {
+            while (offset < size) {
+                int toRead = (int) Math.min(chunkSize, size - offset);
+                HttpURLConnection partConn = openConn("/api/uploads/" + uploadId + "/part/" + partIdx, "PUT", 120_000);
+                try {
+                    partConn.setDoOutput(true);
+                    partConn.setFixedLengthStreamingMode(toRead);
+                    partConn.setRequestProperty("Content-Type", "application/octet-stream");
+                    try (OutputStream out = partConn.getOutputStream()) {
+                        byte[] buf = new byte[IO_BUFFER];
+                        int remaining = toRead;
+                        while (remaining > 0) {
+                            int r = in.read(buf, 0, Math.min(buf.length, remaining));
+                            if (r == -1) break;
+                            out.write(buf, 0, r);
+                            remaining -= r;
+                        }
+                        out.flush();
+                    }
+                    int code = partConn.getResponseCode();
+                    if (code != 200) {
+                        throw new IOException("分片 " + partIdx + " 上传失败 HTTP " + code);
+                    }
+                } finally {
+                    partConn.disconnect();
+                }
+                offset += toRead;
+                partIdx++;
+            }
+        }
+
+        JSONObject donePayload = new JSONObject();
+        donePayload.put("parts", partIdx);
+        donePayload.put("sha256", sha256);
+        postJson("/api/uploads/" + uploadId + "/complete", donePayload, 201);
+    }
+
+    private JSONObject postJson(String path, JSONObject payload, int expectedCode) throws Exception {
+        byte[] bytes = payload.toString().getBytes(StandardCharsets.UTF_8);
+        HttpURLConnection conn = openConn(path, "POST", 60_000);
+        try {
+            conn.setDoOutput(true);
+            conn.setFixedLengthStreamingMode(bytes.length);
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            try (OutputStream out = conn.getOutputStream()) {
+                out.write(bytes);
+            }
+            int code = conn.getResponseCode();
+            if (code != expectedCode) {
+                throw new IOException("请求失败 " + path + " HTTP " + code);
+            }
+            return new JSONObject(readAllUtf8(conn.getInputStream()));
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private static String sha256OfFile(File file) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        try (InputStream in = new BufferedInputStream(new FileInputStream(file))) {
+            byte[] buf = new byte[IO_BUFFER];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                md.update(buf, 0, n);
+            }
+        }
+        return bytesToHex(md.digest());
+    }
+
+    private static String bytesToHex(byte[] bytes) {
+        StringBuilder sb = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) {
+            sb.append(String.format(Locale.US, "%02x", b & 0xff));
+        }
+        return sb.toString();
+    }
+
+    private static String readAllUtf8(InputStream in) throws IOException {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = in.read(buf)) != -1) {
+            bos.write(buf, 0, n);
+        }
+        return bos.toString("UTF-8");
+    }
+
+    private static String guessMime(String filename) {
+        int dot = filename.lastIndexOf('.');
+        if (dot >= 0 && dot < filename.length() - 1) {
+            String ext = filename.substring(dot + 1).toLowerCase(Locale.US);
+            String m = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+            if (m != null) return m;
+        }
+        return "application/octet-stream";
+    }
+}
